@@ -99,6 +99,7 @@
     <ClInclude Include="src\Geometry.h" />
     <ClInclude Include="src\Mesh.h" />
     <ClInclude Include="src\Pipeline.h" />
+    <ClInclude Include="src\Scene.h" />
     <ClInclude Include="src\Texture.h" />
     <ClInclude Include="src\Util.h" />
     <ClInclude Include="src\Window.h" />

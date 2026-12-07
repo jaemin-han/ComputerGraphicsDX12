@@ -2,6 +2,8 @@
 
 #include <DirectXMath.h>
 
+#include <cstddef>
+
 // 셰이더 cbuffer와 같은 배치의 C++ 구조체를 모은다. 행렬은 HLSL이 읽는 순서에
 // 맞춰 전치해서 넣는다. HLSL은 float4(16바이트) 경계를 넘지 않게 값을
 // 채우므로 C++에도 같은 자리에 padding을 둔다.
@@ -13,7 +15,7 @@ struct Material {
     DirectX::XMFLOAT3 albedo;
     float metallic;
     float roughness;
-    // 0이 아니면 albedo 대신 t3(바닥 텍스처)를 월드 xz로 읽는다.
+    // 0이 아니면 albedo 대신 t2(바닥 텍스처)를 월드 xz로 읽는다.
     int useAlbedoTexture;
     float padding[2];
 };
@@ -24,8 +26,6 @@ struct Material {
 struct MeshConstants {
     DirectX::XMFLOAT4X4 model;
     DirectX::XMFLOAT4X4 invTranspose;
-    DirectX::XMFLOAT4X4 view;
-    DirectX::XMFLOAT4X4 projection;
     Material material;
 };
 
@@ -48,16 +48,15 @@ struct SpotLight {
     float spotPower;
     // 그림자 맵을 그릴 때 쓴 광원의 view * projection이다(전치해서 넣는다).
     // 메시 PS가 픽셀의 월드 위치를 그림자 맵과 같은 기준으로 다시 투영할 때
-    // 쓴다. 그림자 패스는 같은 두 행렬을 드로우별 b0의 view, projection으로
-    // 받는다(13.4의 [읽기 1]처럼 한 행렬이 두 곳에 들어간다).
+    // 쓴다. 그림자 패스의 VS는 자기 b1에서 두 행렬을 각각 읽는다.
     DirectX::XMFLOAT4X4 viewProj;
 };
 
-// b1(cbuffer SceneConstants)다. 한 프레임 동안 모든 드로우가 같은 값을 읽는
-// 장면 전체의 데이터다. 광원이 움직이면 바뀌는 값(광원 행렬)도 여기에 둔다.
-// 그림자 맵 SRV는 "어느 자원을 어떤 형식으로 읽나"만 적은 칸이라, 그림자 맵의
-// 내용이 프레임마다 바뀌어도 다시 쓰지 않는다.
-struct SceneConstants {
+// b1(cbuffer PassConstants)이다. VS가 뷰와 투영을 읽고, 메인 PS가 조명과
+// 디버그 값을 읽는다.
+struct PassConstants {
+    DirectX::XMFLOAT4X4 view;
+    DirectX::XMFLOAT4X4 projection;
     DirectX::XMFLOAT3 eyeWorld;
     // 0이면 최종 색, 1부터는 중간값 하나(F, D, G, kDiffuse, 확산 BRDF, 정반사
     // BRDF, BRDF 합, 원뿔 감쇠, 그림자 계수)를 보여 준다. 번호는
@@ -67,6 +66,16 @@ struct SceneConstants {
 };
 
 static_assert(sizeof(Material) == 2 * 16, "Must match HLSL Material.");
-static_assert(sizeof(MeshConstants) == 18 * 16, "Must match HLSL b0.");
+static_assert(offsetof(Material, metallic) == 12);
+static_assert(offsetof(Material, roughness) == 16);
+static_assert(offsetof(Material, useAlbedoTexture) == 20);
+static_assert(sizeof(MeshConstants) == 10 * 16, "Must match HLSL b0.");
+static_assert(offsetof(MeshConstants, invTranspose) == 4 * 16);
+static_assert(offsetof(MeshConstants, material) == 8 * 16);
 static_assert(sizeof(SpotLight) == 7 * 16, "Must match HLSL SpotLight.");
-static_assert(sizeof(SceneConstants) == 8 * 16, "Must match HLSL b1.");
+static_assert(offsetof(SpotLight, viewProj) == 3 * 16);
+static_assert(sizeof(PassConstants) == 16 * 16, "Must match HLSL b1.");
+static_assert(offsetof(PassConstants, projection) == 4 * 16);
+static_assert(offsetof(PassConstants, eyeWorld) == 8 * 16);
+static_assert(offsetof(PassConstants, debugView) == 8 * 16 + 12);
+static_assert(offsetof(PassConstants, spotLight) == 9 * 16);

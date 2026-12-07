@@ -63,6 +63,9 @@
     <ClInclude Include="src\Pipeline.h">
       <Filter>Renderer</Filter>
     </ClInclude>
+    <ClInclude Include="src\Scene.h">
+      <Filter>Renderer</Filter>
+    </ClInclude>
     <ClInclude Include="src\Texture.h">
       <Filter>Resources</Filter>
     </ClInclude>

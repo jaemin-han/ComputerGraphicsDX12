@@ -8,11 +8,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 
 #include "Camera.h"
 #include "ConstantBuffers.h"
 #include "FrameResource.h"
-#include "Mesh.h"
+#include "Scene.h"
 #include "Texture.h"
 
 using Microsoft::WRL::ComPtr;
@@ -33,16 +34,14 @@ class Engine {
     // CPU가 GPU를 기다리지 않고 앞서 제출할 수 있는 프레임 수다. 스왑체인이
     // 정하는 kBackBufferCount와는 별개다.
     static constexpr UINT kFrameCount = 2;
-    // 프레임마다 상수를 쓰는 업로드 버퍼 크기다. 지금은 장면 b1 하나와 드로우
-    // 23개(그림자 패스의 구 10개와 바닥, 메인 패스의 하늘, 구 10개, 바닥)의
-    // b0(288바이트)이 256바이트 정렬로 512바이트씩, 약 12KB를 쓴다. 넘치면
-    // WriteConstants가 예외를 던지므로 여유 있게 잡는다.
-    static constexpr UINT64 kConstantBufferSize = 64 * 1024;
+    // 256바이트 칸 1024개 중 하늘 b0과 패스 b1 두 벌에 3칸을 쓴다.
+    // 나머지로 그림자와 메인에 모두 그리는 장면 항목 510개를 담을 수 있다.
+    static constexpr UINT64 kConstantBufferSize = 256 * 1024;
     // 루트 시그니처의 파라미터 번호다. 0은 드로우별 b0(루트 CBV, VS와 PS),
-    // 1은 PS의 t0~t3(디스크립터 테이블), 2는 프레임별 b1(루트 CBV, PS)이다.
+    // 1은 PS의 t0~t3(디스크립터 테이블), 2는 패스별 b1(루트 CBV, VS와 PS)이다.
     static constexpr UINT kRootMeshConstants = 0;
     static constexpr UINT kRootTextures = 1;
-    static constexpr UINT kRootSceneConstants = 2;
+    static constexpr UINT kRootPassConstants = 2;
 
     // 셰이더 가시 힙의 칸 배치다. 디스크립터 테이블은 "시작 칸부터 연속 N칸"만
     // 가리킬 수 있으므로, 셰이더가 읽는 칸을 앞에 모으고 칸 번호와 t 번호를
@@ -79,6 +78,7 @@ class Engine {
     void CreateShadowMap();
     void CreatePipeline();
     void CreateFence();
+    void CreateDemoScene();
     void LoadTextures();
     void CreateTextureViews();
     // 그림자 맵에 DSV(그림자 패스가 깊이를 씀)와 SRV(메시 PS가 읽음)를 만든다.
@@ -96,11 +96,8 @@ class Engine {
     void Transition(ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
                     D3D12_RESOURCE_STATES after);
     void Render();
-    // 구 격자와 바닥을 주어진 view, projection으로 그린다. 그림자 패스는 광원의
-    // 행렬로, 메인 패스는 카메라의 행렬로 같은 장면을 그린다. 하늘은 그림자를
-    // 드리우지 않으므로 여기에 넣지 않는다.
-    void DrawScene(FrameResource &frame, DirectX::FXMMATRIX view,
-                   DirectX::CXMMATRIX projection);
+    // 호출한 패스의 b1을 사용해 장면 항목을 그린다. 하늘은 따로 그린다.
+    void DrawScene(FrameResource &frame);
     void DrawMesh(FrameResource &frame, const Mesh &mesh,
                   const MeshConstants &constants);
 
@@ -145,9 +142,8 @@ class Engine {
     ComPtr<ID3D12PipelineState> m_skyPipeline;
     ComPtr<ID3D12PipelineState> m_meshPipeline;
 
-    // 구는 반지름 1인 메시 하나를 드로우마다 모델 행렬로 옮겨 그린다.
-    Mesh m_sphere;
-    Mesh m_ground;
+    Scene m_scene;
+    std::size_t m_skyMeshIndex = 0;
 
     // t1(하늘), t0(하늘의 확산 조명), t2(바닥)이다. t0은 직접광 PBR로 바꾸며
     // 읽는 셰이더가 없어졌고, IBL 단계에서 다시 쓴다.
@@ -163,8 +159,8 @@ class Engine {
     // ImGui가 kGuiFontSlot 칸에 SRV를 쓰고 아직 돌려주지 않았는지다.
     bool m_guiFontSlotUsed = false;
 
-    // ImGui로 고치는 조명 설정이다. 프레임마다 b1에 옮겨 쓰고, 그림자 패스의
-    // 광원 행렬도 여기서 만든다.
+    // ImGui로 고치는 조명 설정이다. 메인 패스 b1과 그림자 패스의 광원 행렬을
+    // 만들 때 쓴다.
     struct LightingSettings {
         // 스포트라이트는 격자 왼쪽 앞 위에서 격자 가운데를 비스듬히 겨눈다.
         // 그림자가 오른쪽 뒤로 떨어져, 앞줄 구의 그림자가 바닥과 뒷줄 구에

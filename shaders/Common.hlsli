@@ -21,8 +21,6 @@ cbuffer MeshConstants : register(b0)
 {
     matrix model;
     matrix invTranspose;
-    matrix view;
-    matrix projection;
     Material material;
 };
 
@@ -38,10 +36,12 @@ struct SpotLight
     matrix viewProj;  // 그림자 맵을 그린 광원의 view * projection이다.
 };
 
-// C++의 SceneConstants와 같은 배치다. 프레임마다 한 번 쓰고 모든 드로우가
-// 같은 값을 읽는다.
-cbuffer SceneConstants : register(b1)
+// C++의 PassConstants와 같은 배치다. 그림자는 광원 행렬을 읽는다.
+// 하늘과 메인은 카메라 행렬을 공유하며, 조명은 메인 PS에서 읽는다.
+cbuffer PassConstants : register(b1)
 {
+    matrix view;
+    matrix projection;
     float3 eyeWorld;
     int debugView;
     SpotLight spotLight;

@@ -45,14 +45,11 @@ constexpr bool kEnableGpuBasedValidation = false;
 // DirectXMath는 행 우선이고 HLSL cbuffer는 기본이 열 우선이라 전치해서 넣는다.
 // 법선 행렬(역행렬의 전치)을 전치하면 역행렬이 되므로 invTranspose에는
 // 역행렬을 그대로 넣는다.
-MeshConstants MakeMeshConstants(FXMMATRIX model, CXMMATRIX view,
-                                CXMMATRIX projection,
+MeshConstants MakeMeshConstants(FXMMATRIX model,
                                 const Material &material = {}) {
     MeshConstants constants = {};
     XMStoreFloat4x4(&constants.model, XMMatrixTranspose(model));
     XMStoreFloat4x4(&constants.invTranspose, XMMatrixInverse(nullptr, model));
-    XMStoreFloat4x4(&constants.view, XMMatrixTranspose(view));
-    XMStoreFloat4x4(&constants.projection, XMMatrixTranspose(projection));
     constants.material = material;
     return constants;
 }
@@ -61,8 +58,7 @@ MeshConstants MakeMeshConstants(FXMMATRIX model, CXMMATRIX view,
 // 카메라라면 보일 장면의 깊이"라서, 메인 카메라의 Camera::View()와 projection이
 // 하는 일을 광원에 대해 한다(13.4 [읽기 1]). position은 광원의 월드 위치,
 // direction은 비추는 쪽으로 가는 단위 벡터다. DirectXMath 행 우선 행렬 그대로
-// 돌려주고, 셰이더에 맞춘 전치는 b0에 쓸 때 MakeMeshConstants()가, b1에 쓸 때
-// Render()가 한다.
+// 돌려주고, Render()가 b1에 쓸 때 셰이더에 맞춰 전치한다.
 void MakeSpotLightMatrices(FXMVECTOR position, FXMVECTOR direction,
                            XMMATRIX &view, XMMATRIX &projection) {
     // LookTo는 up과 direction의 외적으로 광원의 오른쪽 축을 만든다. 둘이
@@ -132,13 +128,53 @@ void Engine::Initialize() {
     // 텍스처 업로드가 GPU 완료를 기다려야 해서 펜스를 먼저 만든다.
     CreateFence();
 
-    m_sphere = Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64));
-    m_ground = Mesh::Create(m_device.Get(), MakeSquare());
+    CreateDemoScene();
     LoadTextures();
     CreateTextureViews();
     InitializeGui();
 
     m_lastFrameTime = std::chrono::steady_clock::now();
+}
+
+void Engine::CreateDemoScene() {
+    // 격자의 구와 하늘이 반지름 1인 메시 하나를 공유한다.
+    m_skyMeshIndex = m_scene.meshes.size();
+    m_scene.meshes.push_back(
+        Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64)));
+    const std::size_t groundMeshIndex = m_scene.meshes.size();
+    m_scene.meshes.push_back(Mesh::Create(m_device.Get(), MakeSquare()));
+
+    for (const GridRow &row : kGridRows) {
+        for (int column = 0; column < kGridColumns; ++column) {
+            const float x = (column - (kGridColumns - 1) * 0.5f) * kGridSpacing;
+            // 구의 중심을 반지름 높이에 둬서 바닥에 닿게 한다.
+            const XMMATRIX world =
+                XMMatrixScaling(kGridSphereRadius, kGridSphereRadius,
+                                kGridSphereRadius) *
+                XMMatrixTranslation(x, kGridSphereRadius, row.z);
+            SceneItem item = {};
+            item.meshIndex = m_skyMeshIndex;
+            XMStoreFloat4x4(&item.world, world);
+            item.material.albedo = row.albedo;
+            item.material.metallic = row.metallic;
+            item.material.roughness = float(column) / (kGridColumns - 1);
+            m_scene.items.push_back(item);
+        }
+    }
+
+    // 정사각형은 -z를 향하므로 x축으로 90도 돌려 위를 향하게 눕힌다.
+    const XMMATRIX groundWorld =
+        XMMatrixScaling(kGroundHalfExtent, kGroundHalfExtent,
+                        kGroundHalfExtent) *
+        XMMatrixRotationX(XM_PIDIV2) *
+        XMMatrixTranslation(kGroundCenter.x, kGroundCenter.y, kGroundCenter.z);
+    SceneItem ground = {};
+    ground.meshIndex = groundMeshIndex;
+    XMStoreFloat4x4(&ground.world, groundWorld);
+    ground.material.albedo = {1.0f, 1.0f, 1.0f};
+    ground.material.roughness = 1.0f;
+    ground.material.useAlbedoTexture = 1;
+    m_scene.items.push_back(ground);
 }
 
 int Engine::Run() {
@@ -395,13 +431,12 @@ void Engine::CreatePipeline() {
     textures.DescriptorTable.pDescriptorRanges = &textureRange;
     textures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-    // 2: 프레임별 b1. 장면 전체의 데이터라 프레임마다 한 번 쓰고 모든
-    // 드로우가 같은 주소를 읽는다. b0처럼 업로드 버퍼의 주소만 넘긴다.
-    D3D12_ROOT_PARAMETER &sceneConstants = rootParameters[kRootSceneConstants];
-    sceneConstants.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    sceneConstants.Descriptor.ShaderRegister = 1; // b1
-    sceneConstants.Descriptor.RegisterSpace = 0;
-    sceneConstants.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    // 2: 패스별 b1. VS가 행렬을, 메인 PS가 조명과 디버그 값을 읽는다.
+    D3D12_ROOT_PARAMETER &passConstants = rootParameters[kRootPassConstants];
+    passConstants.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    passConstants.Descriptor.ShaderRegister = 1; // b1
+    passConstants.Descriptor.RegisterSpace = 0;
+    passConstants.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     // 바꿀 일이 없는 샘플러라 루트 시그니처에 정적 샘플러로 넣는다. 샘플러
     // 힙과 바인딩 호출이 필요 없다.
@@ -825,31 +860,12 @@ void Engine::Render() {
         lightDirection = XMVectorSet(0.0f, -1.0f, 0.0f, 0.0f);
     lightDirection = XMVector3Normalize(lightDirection);
 
-    // 광원 행렬은 두 곳에 들어간다. 그림자 패스는 드로우별 b0의 view,
-    // projection으로 받아 장면을 광원 시점에서 그리고, 메시 PS는 b1의
-    // spotLight.viewProj로 받아 픽셀을 같은 기준으로 다시 투영한다.
+    // 그림자 VS는 광원 행렬로 깊이를 그리고, 메인 PS는 그 두 행렬을 합친
+    // spotLight.viewProj로 픽셀을 그림자 맵에 다시 투영한다.
     XMMATRIX lightView;
     XMMATRIX lightProjection;
     MakeSpotLightMatrices(lightPosition, lightDirection, lightView,
                           lightProjection);
-
-    // 장면 데이터(b1)는 모든 드로우가 같으므로 프레임마다 한 번 쓰고 한 번
-    // 연결한다. 루트 인자는 다시 설정할 때까지 이후 드로우에 남는다.
-    SceneConstants scene = {};
-    XMStoreFloat3(&scene.eyeWorld, eye);
-    scene.debugView = m_lighting.debugView;
-    SpotLight &spot = scene.spotLight;
-    spot.position = m_lighting.position;
-    XMStoreFloat3(&spot.radiance,
-                  XMLoadFloat3(&m_lighting.color) * m_lighting.intensity);
-    spot.fallOffStart = m_lighting.fallOffStart;
-    spot.fallOffEnd = m_lighting.fallOffEnd;
-    XMStoreFloat3(&spot.direction, lightDirection);
-    spot.spotPower = m_lighting.spotPower;
-    XMStoreFloat4x4(&spot.viewProj,
-                    XMMatrixTranspose(lightView * lightProjection));
-    m_commandList->SetGraphicsRootConstantBufferView(
-        kRootSceneConstants, frame.WriteConstants(&scene, sizeof(scene)));
 
     // ---- 1. 그림자 패스: 광원 시점의 깊이를 그림자 맵에 남긴다 ----
     // 13.4 [읽기 3]의 쓰기 단계다. 그림자 맵은 프레임 경계에서 늘 DEPTH_WRITE
@@ -876,9 +892,15 @@ void Engine::Render() {
     m_commandList->RSSetViewports(1, &shadowViewport);
     m_commandList->RSSetScissorRects(1, &shadowScissor);
 
-    // 광원 시점에서 그린다. DrawScene()은 두 행렬을 b0의 view, projection으로
-    // 넣는다.
-    DrawScene(frame, lightView, lightProjection);
+    // 그림자 드로우 모두가 광원 행렬을 담은 b1 한 벌을 읽는다.
+    PassConstants shadowPass = {};
+    XMStoreFloat4x4(&shadowPass.view, XMMatrixTranspose(lightView));
+    XMStoreFloat4x4(&shadowPass.projection, XMMatrixTranspose(lightProjection));
+    const D3D12_GPU_VIRTUAL_ADDRESS shadowPassAddress =
+        frame.WriteConstants(&shadowPass, sizeof(shadowPass));
+    m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
+                                                     shadowPassAddress);
+    DrawScene(frame);
 
     // 그림자 맵을 쓰기에서 읽기로 바꾼다. 위 그림자 패스가 깊이를 다 쓴 뒤,
     // 아래 메시 PS가 t3으로 읽기 전이다. DX11은 같은 텍스처를 DSV에서 풀고
@@ -915,22 +937,40 @@ void Engine::Render() {
     m_commandList->RSSetViewports(1, &viewport);
     m_commandList->RSSetScissorRects(1, &scissor);
 
+    // 카메라 b1은 새 주소에 쓰고 하늘부터 메인 메시까지 공유한다.
+    PassConstants cameraPass = {};
+    XMStoreFloat4x4(&cameraPass.view, XMMatrixTranspose(view));
+    XMStoreFloat4x4(&cameraPass.projection, XMMatrixTranspose(projection));
+    XMStoreFloat3(&cameraPass.eyeWorld, eye);
+    cameraPass.debugView = m_lighting.debugView;
+    SpotLight &spot = cameraPass.spotLight;
+    spot.position = m_lighting.position;
+    XMStoreFloat3(&spot.radiance,
+                  XMLoadFloat3(&m_lighting.color) * m_lighting.intensity);
+    spot.fallOffStart = m_lighting.fallOffStart;
+    spot.fallOffEnd = m_lighting.fallOffEnd;
+    XMStoreFloat3(&spot.direction, lightDirection);
+    spot.spotPower = m_lighting.spotPower;
+    XMStoreFloat4x4(&spot.viewProj,
+                    XMMatrixTranspose(lightView * lightProjection));
+    const D3D12_GPU_VIRTUAL_ADDRESS cameraPassAddress =
+        frame.WriteConstants(&cameraPass, sizeof(cameraPass));
+    m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
+                                                     cameraPassAddress);
+
     // 하늘: 맨 먼저 깊이 없이 그린다. 뷰에서 이동을 빼서 하늘 구가 늘 카메라
     // 중심에 있게 하면, 카메라가 움직여도 하늘은 무한히 먼 것처럼 따라온다.
     // 반지름 1 구를 10배로 키워 near(0.01)와 far(100) 사이에 둔다.
     m_commandList->SetPipelineState(m_skyPipeline.Get());
-    XMMATRIX skyView = view;
-    skyView.r[3] = XMVectorSet(0.0f, 0.0f, 0.0f, 1.0f);
-    DrawMesh(frame, m_sphere,
-             MakeMeshConstants(XMMatrixScaling(10.0f, 10.0f, 10.0f), skyView,
-                               projection));
+    DrawMesh(frame, m_scene.meshes[m_skyMeshIndex],
+             MakeMeshConstants(XMMatrixScaling(10.0f, 10.0f, 10.0f)));
 
     // 구 격자와 바닥. 깊이 테스트가 있어서 그리는 순서와 상관없이 카메라에
     // 가까운 것이 남는다. 하늘은 깊이를 쓰지 않았으므로 깊이 버퍼는 클리어 값
     // 그대로이고, 이 메시들은 하늘 위에 덮인다. 메시 PS가 그림자 맵(t3)을
     // 읽는 것은 여기서부터다.
     m_commandList->SetPipelineState(m_meshPipeline.Get());
-    DrawScene(frame, view, projection);
+    DrawScene(frame);
 
     // UI는 장면 위에 마지막으로 그린다. 백엔드는 자기 PSO, 루트 시그니처,
     // 테이블을 묶으므로 이 뒤에 장면을 더 그리려면 엔진 것을 다시 묶어야 한다.
@@ -967,42 +1007,12 @@ void Engine::Render() {
     m_frameIndex = (m_frameIndex + 1) % kFrameCount;
 }
 
-void Engine::DrawScene(FrameResource &frame, FXMMATRIX view,
-                       CXMMATRIX projection) {
-    // 구 격자를 먼저, 바닥을 마지막에 그린다. 픽셀은 자기 표면의 재질만
-    // 읽으므로 재질을 드로우별 b0에 직접 넣는다. 그림자 패스에서는 PS가 재질을
-    // 읽지 않지만 같은 상수를 그대로 쓴다. 구는 바닥에 닿도록 중심을 반지름
-    // 높이에 둔다.
-    for (const GridRow &row : kGridRows) {
-        for (int column = 0; column < kGridColumns; ++column) {
-            const float x = (column - (kGridColumns - 1) * 0.5f) * kGridSpacing;
-            const XMMATRIX model =
-                XMMatrixScaling(kGridSphereRadius, kGridSphereRadius,
-                                kGridSphereRadius) *
-                XMMatrixTranslation(x, kGridSphereRadius, row.z);
-            Material material = {};
-            material.albedo = row.albedo;
-            material.metallic = row.metallic;
-            material.roughness = float(column) / (kGridColumns - 1);
-            DrawMesh(frame, m_sphere,
-                     MakeMeshConstants(model, view, projection, material));
-        }
+void Engine::DrawScene(FrameResource &frame) {
+    for (const SceneItem &item : m_scene.items) {
+        const Mesh &mesh = m_scene.meshes[item.meshIndex];
+        const XMMATRIX world = XMLoadFloat4x4(&item.world);
+        DrawMesh(frame, mesh, MakeMeshConstants(world, item.material));
     }
-
-    // 정사각형은 -z를 향하므로 x축으로 90도 돌려 위를 향하게 눕힌다. 바닥도
-    // 그림자 패스에서 깊이를 쓴다. 바닥에 그림자를 드리울 물체는 없지만,
-    // 메인 패스와 같은 장면을 그려 두 패스의 기준을 맞춘다.
-    const XMMATRIX groundModel =
-        XMMatrixScaling(kGroundHalfExtent, kGroundHalfExtent,
-                        kGroundHalfExtent) *
-        XMMatrixRotationX(XM_PIDIV2) *
-        XMMatrixTranslation(kGroundCenter.x, kGroundCenter.y, kGroundCenter.z);
-    Material groundMaterial = {};
-    groundMaterial.albedo = {1.0f, 1.0f, 1.0f};
-    groundMaterial.roughness = 1.0f;
-    groundMaterial.useAlbedoTexture = 1;
-    DrawMesh(frame, m_ground,
-             MakeMeshConstants(groundModel, view, projection, groundMaterial));
 }
 
 void Engine::DrawMesh(FrameResource &frame, const Mesh &mesh,
