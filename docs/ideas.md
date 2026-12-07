@@ -54,3 +54,24 @@ DX11 스텐실 거울 실습(`ComputerGraphicsDX11_Part3` 13 Step1~2)에서 확�
 2. **Clip plane (`SV_ClipDistance0` 대 PS `clip()`)**: 거울 평면 부호 거리로 거울 뒤 물체를 하드웨어 클리핑하는 방식과 PS `clip()` 의 PS 호출·비용 차이 PIX 비교.
 3. **Oblique near plane (Lengyel 기법)**: 셰이더 수정 없이 반사 투영 행렬의 near 평면을 거울 평면에 맞추되, far 평면 왜곡에 따른 원거리 z-fighting 발생 여부 확인.
 4. **(선택 대조) Render-to-texture 평면 반사**: 추가 RT 비용 및 거칠기·노멀 왜곡 활용성 비교.
+
+---
+
+## 4. 그림자 맵 Slope-Based Bias 비교 실험 (경량 후보)
+
+현재 스포트라이트 그림자 맵(`shaders/MeshPixelShader.hlsl` 의 `ShadowFactor`)은 고정 상수 NDC 깊이 bias(`1e-4f`)만 적용하고 있어, 구의 명암 경계(`n·l ≈ 0`)처럼 광선이 비스듬히 스치는 표면에서 shadow acne가 남고 상수 bias를 키우면 접촉부 peter panning이 생기는 트레이드오프를 해결·비교하는 실험이다.
+
+### 구현·비교할 방식
+
+1. **기준선 — 고정 상수 NDC bias (`1e-4f` / `1e-3f`)**
+   - 표면 기울기와 무관하게 같은 깊이 오프셋을 적용해, 정면과 비스듬한 면을 동시에 만족시키기 어려운 한계를 기준선으로 확인.
+2. **래스터라이저 Slope-Scaled Depth Bias (`D3D12_RASTERIZER_DESC`)**
+   - 그림자 패스 PSO의 `DepthBias`, `SlopeScaledDepthBias`, `DepthBiasClamp` 를 설정해, 깊이 기록 단계에서 그림자 맵 텍셀 공간의 깊이 기울기(`max(|dz/dx|, |dz/dy|)`)에 비례한 bias를 하드웨어로 부여.
+3. **셰이더 기반 Slope-Based Bias (`n·l` 기반 및 Normal Offset Bias)**
+   - PS에서 입사각에 따라 `max(maxBias * (1.0 - n·l), minBias)` (또는 `tan(acos(n·l))` 클램프)로 동적 깊이 bias를 계산해 명암 경계 acne를 억제.
+   - **(선택 대조) Normal Offset Bias**: 그림자 맵 샘플링 전 월드 위치를 기하 법선 방향으로 그림자 텍셀 크기와 `(1 - n·l)` 에 비례해 밀어, 깊이만 밀 때 생기는 peter panning 완화 효과를 비교.
+
+### 구현 시 챙길 포인트
+
+1. **하드웨어 bias 대 셰이더 bias 트레이드오프**: 래스터라이저 `SlopeScaledDepthBias` 는 삼각형 기하 기울기를 바로 쓰지만 PSO 고정 상태라 런타임 파라미터 변경에 PSO 재생성·전환이 필요하다. 반면 셰이더 bias는 ImGui 슬라이더로 즉시 조정하기 쉽고, 노멀 맵 도입 후에는 셰이딩 법선이 아니라 기하 법선을 써야 자기 그림자 왜곡을 막는다.
+2. **클램프와 PCF 반경 연계**: 비스듬한 각도(`n·l → 0`)에서 bias가 과도하게 커지지 않도록 상한(`DepthBiasClamp` 등)을 두고, `3×3` PCF 커널 반경과 해상도(`256²` / `2048²`) 변화에 따른 shadow acne 소거·peter panning 발생 경계를 구-바닥 접촉부 및 얇은 지오메트리에서 비교한다.
