@@ -773,6 +773,12 @@ void Engine::Render() {
         std::chrono::duration<float>(now - m_lastFrameTime).count(), 0.1f);
     m_lastFrameTime = now;
     BuildGui();
+    // Esc는 창 닫기 버튼과 같은 WM_CLOSE 경로로 보내, 루프를 빠져나와 GPU
+    // 대기와 자원 해제를 거쳐 끝나게 한다. ImGui 입력 칸을 편집하던 중의 Esc는
+    // 편집 취소라서 종료하지 않는다.
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) &&
+        !ImGui::GetIO().WantCaptureKeyboard)
+        PostMessage(m_window, WM_CLOSE, 0, 0);
     UpdateCamera(deltaSeconds);
 
     // 이 칸은 kFrameCount 프레임 전에 마지막으로 제출됐다. GPU가 그 제출을
