@@ -1,5 +1,7 @@
 #pragma once
 
+#include <d3d12.h>
+
 #include <cstddef>
 #include <vector>
 
@@ -17,3 +19,6 @@ struct Scene {
     std::vector<Mesh> meshes;
     std::vector<SceneItem> items;
 };
+
+// 기본 데모 장면(재질 구 10개 격자와 바닥)을 만든다.
+Scene CreateDemoScene(ID3D12Device *device);

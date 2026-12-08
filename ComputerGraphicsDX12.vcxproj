@@ -85,8 +85,10 @@
     <ClCompile Include="src\Engine.cpp" />
     <ClCompile Include="src\FrameResource.cpp" />
     <ClCompile Include="src\Geometry.cpp" />
+    <ClCompile Include="src\GltfLoader.cpp" />
     <ClCompile Include="src\Mesh.cpp" />
     <ClCompile Include="src\Pipeline.cpp" />
+    <ClCompile Include="src\Scene.cpp" />
     <ClCompile Include="src\Texture.cpp" />
     <ClCompile Include="src\Util.cpp" />
     <ClCompile Include="src\Window.cpp" />
@@ -97,6 +99,7 @@
     <ClInclude Include="src\Engine.h" />
     <ClInclude Include="src\FrameResource.h" />
     <ClInclude Include="src\Geometry.h" />
+    <ClInclude Include="src\GltfLoader.h" />
     <ClInclude Include="src\Mesh.h" />
     <ClInclude Include="src\Pipeline.h" />
     <ClInclude Include="src\Scene.h" />
@@ -117,6 +120,12 @@
     </CopyFileToFolders>
     <CopyFileToFolders Include="assets\textures\cobblestone_albedo.png">
       <DestinationFolders>$(OutDir)assets\textures</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured.gltf">
+      <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured0.bin">
+      <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
     </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>

@@ -240,3 +240,17 @@ RTX 5070에서 PIX 2610.28로 해상도별 GPU 캡처 한 프레임을 재생했
 - `b0` 구조체는 288B에서 160B로 줄었고, 256B 정렬 단위로는 드로우당 512B에서 256B가 됐다. C++ `static_assert` 로 크기와 오프셋을 검사하고 FXC 출력의 HLSL 배치와 대조했다. 현재 프레임 예산은 `b0` 23칸과 `b1` 2칸으로 6,400B다.
 - 프레임당 128KiB로 늘리는 안은 두 패스에 모두 그리는 항목 254개까지 담는다. 이후 장면을 위한 여유를 확보하려고 256KiB를 골랐다. 하늘 1칸과 패스 상수 2칸을 남기면 두 패스에 모두 그리는 항목 510개를 담고, `kFrameCount = 2` 에서 두 버퍼의 용량 합계는 512KiB다.
 - RTX 5070의 Debug x64 실행에서 Esc 종료 코드 0, `[D3D12 WARNING]` 과 `[D3D12 ERROR]` 각각 0건을 확인했다. 1920×1080 기본 카메라·ImGui 기본값 캡처의 RGB 비교에서 차이는 FPS·프레임 시간 표시 77픽셀과 창 하단 양쪽 모서리 36픽셀에만 있었다. 두 캡처는 `C:\Jaemin\_captures\ComputerGraphicsDX12\` 의 `2026-12-07-baseline-before-scene-split.png` 와 `2026-12-07-after-scene-split.png` 다.
+
+### 12/08 cgltf 최소 로더와 BoxTextured 단색 출력
+
+- 화면: [BoxTextured 단색 출력](images/2026-12-08-gltf-box-textured-solid.png). 후면 컬링(`D3D12_CULL_MODE_BACK`, CW 앞면)을 켠 상태에서 실루엣과 세 면의 명암이 정상으로 보인다. 에셋은 Khronos 공식 `glTF-Sample-Assets` 의 `Models/BoxTextured/glTF/` (`BoxTextured.gltf`, `BoxTextured0.bin`)다.
+- 고른 안(장면·하늘 분리): 구 격자(`CreateDemoScene`)와 glTF 로더(`LoadGltfScene`)가 모두 같은 `Scene` 타입을 만들어 반환하고, 앱 시작 인자(`--scene grid|box`)로 초기 장면을 선택한다. 하늘 구는 장면 메시 배열(`m_skyMeshIndex`)에서 떼어 내 `Engine` 의 `m_skyMesh` 로 분리했다. 버린 안: 하늘 구를 장면 메시 배열에 계속 두기. 이유: glTF 장면에는 구 메시가 없고, 하늘 구는 장면 데이터가 아니라 스카이 패스 전용 지오메트리다.
+- 고른 안(RH → LH 및 와인딩): 로딩 시 정점(`position.z`, `normal.z`) 부호 반전, 변환 행렬 기저 변환($C M_{\text{rh}} C$), 삼각형 인덱스 `(i0, i2, i1)` 스왑으로 LH + CW 데이터로 정규화했다. 버린 안: 정점을 RH 그대로 두고 `SceneItem::world` 끝에만 `scale(1, 1, -1)` 을 곱하거나, glTF용 `FrontCounterClockwise` PSO를 따로 두기. 이유: 로딩 시 정규화하면 `world` 가 반사 행렬($\det = -1$)이 되지 않고 구 격자와 glTF가 같은 `Scene` · 같은 PSO 규약을 공유해 이후 탄젠트·미러링 추적이 단순해진다. 메시는 기존 `UPLOAD` 경로를 유지했다.
+- 고른 안(노드 변환 누적): glTF의 열 우선 `matrix[16]` 을 전치 없이 `XMFLOAT4X4` 에 그대로 적재하고, TRS는 `S * R * T`, 계층 누적은 `local * parentWorld` 로 내려간 뒤 `SceneItem::world` 에 저장할 때 LH 기저 변환을 적용했다.
+- 처음 틀렸다가 바로잡은 판단(학습 기록):
+  - glTF `matrix[16]` 을 행 우선으로 쓰려면 전치해야 한다고 답했다. 열 우선 저장·열 벡터($M v$)와 행 우선 저장·행 벡터($v M$)가 함께 뒤집히므로 메모리 순서 그대로 복사하는 것 자체가 수학적 전치($M_{\text{col}}^T$)에 해당함을 이동·회전 사례로 확인했다.
+  - RH → LH 행렬 변환에서 `translate.z` 만 뒤집으면 되는지 질문했다. `BoxTextured` 의 `node 0` 회전 행렬 반례(`v0` 좌표가 `(-0.5, -0.5, +0.5)` 로 틀어짐)로 회전 성분까지 바꾸는 기저 변환 $C M_{\text{rh}} C$ 가 필요함을 확인했다.
+  - 계층 누적 코드에서 처음 `parentWorld * local` 로 썼다(사람 root를 월드로 옮긴 뒤 관절을 움직이는 좌표축 관점과 정점 변환 관점을 혼동). `BoxTextured` 는 자식 `node 1` 이 항등이라 겉으로 통과했지만, 자식 이동이 붙은 반례에서 부모 회전이 적용되지 않음을 확인하고 `local * parentWorld` 로 바로잡았다.
+- 검증 결과(RTX 5070, Debug x64):
+  - `--scene box`: `Loaded glTF: BoxTextured.gltf (1 meshes, 1 items)`, `det=1, v0=(-0.5, 0.5, -0.5), n0=(0, 1, 0)` 확인. Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건. 캡처는 `C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-08-box-textured-solid.png` 와 `docs/portfolio/images/2026-12-08-gltf-box-textured-solid.png` 다.
+  - 기본 구 격자: Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건. 1920×1080 캡처(`C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-08-after-gltf-grid.png`)를 기준 캡처(`2026-12-07-after-scene-split.png`)와 RGB 비교한 결과 ImGui FPS 표시 영역 44픽셀 외 차이는 0픽셀이었다.

@@ -18,13 +18,18 @@
 
 using Microsoft::WRL::ComPtr;
 
+enum class SceneKind {
+    SphereGrid,
+    BoxTextured,
+};
+
 // 프로그램이 도는 동안 main()에서 하나만 만든다. 디바이스부터 펜스까지 GPU
 // 객체를 갖고, 루트 시그니처와 PSO를 정하고, 한 프레임의 드로우를 기록한다.
 class Engine {
   public:
     ~Engine();
 
-    void Initialize();
+    void Initialize(SceneKind sceneKind = SceneKind::SphereGrid);
     int Run();
 
   private:
@@ -78,7 +83,7 @@ class Engine {
     void CreateShadowMap();
     void CreatePipeline();
     void CreateFence();
-    void CreateDemoScene();
+    void LoadScene(SceneKind sceneKind);
     void LoadTextures();
     void CreateTextureViews();
     // 그림자 맵에 DSV(그림자 패스가 깊이를 씀)와 SRV(메시 PS가 읽음)를 만든다.
@@ -143,7 +148,7 @@ class Engine {
     ComPtr<ID3D12PipelineState> m_meshPipeline;
 
     Scene m_scene;
-    std::size_t m_skyMeshIndex = 0;
+    Mesh m_skyMesh;
 
     // t1(하늘), t0(하늘의 확산 조명), t2(바닥)이다. t0은 직접광 PBR로 바꾸며
     // 읽는 셰이더가 없어졌고, IBL 단계에서 다시 쓴다.

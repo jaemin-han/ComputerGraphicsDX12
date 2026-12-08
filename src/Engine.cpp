@@ -19,6 +19,7 @@
 #include <imgui_impl_win32.h>
 
 #include "Geometry.h"
+#include "GltfLoader.h"
 #include "Pipeline.h"
 #include "Util.h"
 #include "Window.h"
@@ -78,25 +79,6 @@ void MakeSpotLightMatrices(FXMVECTOR position, FXMVECTOR direction,
         XMMatrixPerspectiveFovLH(XMConvertToRadians(70.0f), 1.0f, 0.1f, 20.0f);
 }
 
-constexpr float kGroundHalfExtent = 5.0f;
-const XMFLOAT3 kGroundCenter = {0.0f, 0.0f, 5.0f};
-
-// 재질 구 격자다. 바닥 위에 두 줄로 늘어놓아 구마다 바로 옆 바닥에 그림자가
-// 지게 한다. 앞줄은 비금속, 뒷줄은 금속이고, 가로로 갈수록 roughness가
-// 0에서 1로 커진다. 반지름은 Part 3 12.1의 구와 같다.
-constexpr int kGridColumns = 5;
-constexpr float kGridSphereRadius = 0.4f;
-constexpr float kGridSpacing = 1.0f;
-struct GridRow {
-    float z;
-    XMFLOAT3 albedo;
-    float metallic;
-};
-const GridRow kGridRows[] = {
-    {4.0f, {0.8f, 0.1f, 0.1f}, 0.0f},   // 빨간 플라스틱
-    {5.5f, {1.0f, 0.78f, 0.34f}, 1.0f}, // 금
-};
-
 } // namespace
 
 Engine::~Engine() {
@@ -115,7 +97,7 @@ Engine::~Engine() {
         ShutdownGui();
 }
 
-void Engine::Initialize() {
+void Engine::Initialize(SceneKind sceneKind) {
     m_window = CreateAppWindow(kWidth, kHeight, L"ComputerGraphicsDX12");
     CreateDevice();
     CreateFrameResources();
@@ -128,7 +110,7 @@ void Engine::Initialize() {
     // 텍스처 업로드가 GPU 완료를 기다려야 해서 펜스를 먼저 만든다.
     CreateFence();
 
-    CreateDemoScene();
+    LoadScene(sceneKind);
     LoadTextures();
     CreateTextureViews();
     InitializeGui();
@@ -136,45 +118,26 @@ void Engine::Initialize() {
     m_lastFrameTime = std::chrono::steady_clock::now();
 }
 
-void Engine::CreateDemoScene() {
-    // 격자의 구와 하늘이 반지름 1인 메시 하나를 공유한다.
-    m_skyMeshIndex = m_scene.meshes.size();
-    m_scene.meshes.push_back(
-        Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64)));
-    const std::size_t groundMeshIndex = m_scene.meshes.size();
-    m_scene.meshes.push_back(Mesh::Create(m_device.Get(), MakeSquare()));
+// 하늘 구는 장면 메시 배열과 분리해 두고, 선택한 장면을 같은 Scene으로 받는다.
+void Engine::LoadScene(SceneKind sceneKind) {
+    m_skyMesh = Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64));
 
-    for (const GridRow &row : kGridRows) {
-        for (int column = 0; column < kGridColumns; ++column) {
-            const float x = (column - (kGridColumns - 1) * 0.5f) * kGridSpacing;
-            // 구의 중심을 반지름 높이에 둬서 바닥에 닿게 한다.
-            const XMMATRIX world =
-                XMMatrixScaling(kGridSphereRadius, kGridSphereRadius,
-                                kGridSphereRadius) *
-                XMMatrixTranslation(x, kGridSphereRadius, row.z);
-            SceneItem item = {};
-            item.meshIndex = m_skyMeshIndex;
-            XMStoreFloat4x4(&item.world, world);
-            item.material.albedo = row.albedo;
-            item.material.metallic = row.metallic;
-            item.material.roughness = float(column) / (kGridColumns - 1);
-            m_scene.items.push_back(item);
-        }
+    if (sceneKind == SceneKind::BoxTextured) {
+        const std::filesystem::path modelPath =
+            ExecutableDirectory() / "assets" / "models" / "BoxTextured" /
+            "BoxTextured.gltf";
+        m_scene = LoadGltfScene(m_device.Get(), modelPath);
+
+        // BoxTextured는 원점 중심 한 변 1 정육면체다. 앞·옆·윗 세 면의
+        // 명암과 실루엣이 함께 보이도록 원점을 비스듬히 바라본다.
+        m_camera = Camera({-1.6f, 1.2f, -2.0f}, std::atan2(1.6f, 2.0f),
+                          std::atan2(1.2f, std::hypot(1.6f, 2.0f)));
+        m_lighting.position = {-2.0f, 2.5f, -2.5f};
+        m_lighting.target = {0.0f, 0.0f, 0.0f};
+        return;
     }
 
-    // 정사각형은 -z를 향하므로 x축으로 90도 돌려 위를 향하게 눕힌다.
-    const XMMATRIX groundWorld =
-        XMMatrixScaling(kGroundHalfExtent, kGroundHalfExtent,
-                        kGroundHalfExtent) *
-        XMMatrixRotationX(XM_PIDIV2) *
-        XMMatrixTranslation(kGroundCenter.x, kGroundCenter.y, kGroundCenter.z);
-    SceneItem ground = {};
-    ground.meshIndex = groundMeshIndex;
-    XMStoreFloat4x4(&ground.world, groundWorld);
-    ground.material.albedo = {1.0f, 1.0f, 1.0f};
-    ground.material.roughness = 1.0f;
-    ground.material.useAlbedoTexture = 1;
-    m_scene.items.push_back(ground);
+    m_scene = CreateDemoScene(m_device.Get());
 }
 
 int Engine::Run() {
@@ -962,7 +925,7 @@ void Engine::Render() {
     // 중심에 있게 하면, 카메라가 움직여도 하늘은 무한히 먼 것처럼 따라온다.
     // 반지름 1 구를 10배로 키워 near(0.01)와 far(100) 사이에 둔다.
     m_commandList->SetPipelineState(m_skyPipeline.Get());
-    DrawMesh(frame, m_scene.meshes[m_skyMeshIndex],
+    DrawMesh(frame, m_skyMesh,
              MakeMeshConstants(XMMatrixScaling(10.0f, 10.0f, 10.0f)));
 
     // 구 격자와 바닥. 깊이 테스트가 있어서 그리는 순서와 상관없이 카메라에
