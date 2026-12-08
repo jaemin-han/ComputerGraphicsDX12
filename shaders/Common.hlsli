@@ -12,7 +12,6 @@ struct Material
     float3 albedo;
     float metallic;
     float roughness;
-    int useAlbedoTexture;
 };
 
 // C++의 MeshConstants와 같은 배치다. 드로우마다 루트 파라미터 0이 이 버퍼의
@@ -45,6 +44,7 @@ cbuffer PassConstants : register(b1)
     float3 eyeWorld;
     int debugView;
     SpotLight spotLight;
+    int forceMipZero;
 };
 
 // 하늘 패스의 VS 출력이다. 큐브맵을 읽을 방향만 넘긴다.

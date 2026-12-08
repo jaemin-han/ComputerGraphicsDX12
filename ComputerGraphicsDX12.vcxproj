@@ -127,6 +127,9 @@
     <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured0.bin">
       <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\BoxTextured\CesiumLogoFlat.png">
+      <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="shaders\MeshVertexShader.hlsl">

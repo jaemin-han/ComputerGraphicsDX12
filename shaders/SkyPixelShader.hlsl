@@ -1,6 +1,6 @@
 #include "Common.hlsli"
 
-// 루트 파라미터 1의 테이블(t0~t3) 중 t1만 읽는다.
+// 루트 파라미터 1의 공유 테이블(t0~t2) 중 t1만 읽는다.
 TextureCube environmentMap : register(t1);
 SamplerState linearWrapSampler : register(s0);
 

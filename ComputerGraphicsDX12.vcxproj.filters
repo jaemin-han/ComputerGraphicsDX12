@@ -109,6 +109,9 @@
     <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured0.bin">
       <Filter>Assets</Filter>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\BoxTextured\CesiumLogoFlat.png">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="shaders\MeshVertexShader.hlsl">

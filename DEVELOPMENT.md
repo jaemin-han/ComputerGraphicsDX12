@@ -13,17 +13,18 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 
 ## 1. 현재 구현 상태 요약
 
-12/07에 기존 장면의 GBV 점검·기준 캡처와 `Scene`/패스 상수 분리를 마쳤고, 12/08에 하늘 메시 분리와 `cgltf` 최소 로더(`BoxTextured` 단색 출력)를 연결했다.
+12/07에 기존 장면의 GBV 점검·기준 캡처와 `Scene`/패스 상수 분리를 마쳤고, 12/08에 하늘 메시 분리·`cgltf` 최소 로더에 이어 재질별 디스크립터 테이블(선형 할당)·sRGB 입출력 분리·`DirectXTex` 밉 체인(`BoxTextured` 베이스 컬러 출력)까지 완료했다.
 
 - **프레임 자원**은 두 벌이다(`kFrameCount = 2`). 각 `FrameResource` 는 명령 할당자, 펜스 값, 256B 경계에 맞춰 쓰는 256KiB 선형 상수 업로드 버퍼를 갖는다. 상수 버퍼의 용량 합계는 512KiB다. 큐·커맨드 리스트·펜스·이벤트는 앱 전체에 하나다.
-- **장면 데이터**는 메시 배열과 평탄한 `SceneItem` 배열이다. 항목은 메시 인덱스, 월드 행렬, 재질을 가진다. 구 격자(`CreateDemoScene`)와 `cgltf` 로더(`LoadGltfScene`)가 모두 같은 `Scene` 타입을 반환하고, 앱 시작 인자(`--scene grid|box`)로 초기 장면을 선택한다. glTF 로딩 시 정점·행렬·인덱스를 LH + CW로 정규화하고, 그림자와 메인 패스는 같은 `DrawScene()` 으로 순회한다. 하늘 구(`m_skyMesh`)는 장면 메시 배열에서 분리해 `Engine` 이 따로 갖는다.
-- **루트 시그니처**와 셰이더 가시 SRV 힙은 각각 하나다. 파라미터 0은 드로우별 `b0` 루트 CBV로, 160B의 `MeshConstants` 가 정렬 후 256B를 쓴다. 파라미터 1은 PS의 `t0~t3` 공유 디스크립터 테이블이다. SRV 힙은 5칸이며 0~2번은 텍스처, 3번은 그림자 맵, 4번은 ImGui 폰트 전용이다. 파라미터 2는 패스별 `b1` 루트 CBV로, 256B의 `PassConstants` 를 VS와 PS에 제공한다. 그림자용 광원 상수와 하늘·메인용 카메라 상수를 서로 다른 주소에 쓴다. 정적 샘플러는 `s0`(선형 반복)과 `s1`(그림자 비교, 흰색 테두리)이다.
+- **장면 데이터**는 메시 배열, 텍스처 배열(`Scene::textures`), 평탄한 `SceneItem` 배열이다. 항목은 메시 인덱스, 월드 행렬, 재질, `baseColorTextureIndex` 를 가진다. 구 격자(`CreateDemoScene`)와 `cgltf` 로더(`LoadGltfScene`)가 모두 같은 `Scene` 타입을 반환하고, 앱 시작 인자(`--scene grid|box`)로 초기 장면을 선택한다. glTF 로딩 시 정점·행렬·인덱스를 LH + CW로 정규화하고 `baseColorTexture` 를 중복 제거해 sRGB·전체 밉 체인으로 로드한다. 그림자와 메인 패스는 같은 `DrawScene()` 으로 순회하며, 하늘 구(`m_skyMesh`)는 `Engine` 이 따로 갖는다.
+- **루트 시그니처**와 셰이더 가시 SRV 힙은 각각 하나다. 파라미터 0은 드로우별 `b0` 루트 CBV(160B, 정렬 후 256B), 파라미터 1은 PS의 공유 테이블 `t0~t2`(3칸: `irradiance`, `environment`, `shadowMap`), 파라미터 2는 패스별 `b1` 루트 CBV(`PassConstants` 272B, 정렬 후 512B, `forceMipZero` 포함), 파라미터 3은 드로우별 재질 테이블 `t3`(1칸: `baseColorTexture`)다. SRV 힙은 256칸이며 `0~2` 번 공유, `3` 번 ImGui 폰트, `4` 번부터 `AllocateSrvSlot()` 선형 할당(`4` 번 1×1 흰색 기본 텍스처, `5~` 장면 텍스처)이다. 텍스처 없는 재질은 4번 칸을 묶어 셰이더에서 `material.albedo * baseColorTexture` 로 통일한다. 정적 샘플러는 `s0`(선형 반복, 전체 밉)과 `s1`(그림자 비교, 흰색 테두리)이다.
+- **sRGB 입출력과 밉 체인**: 베이스 컬러 PNG는 `WIC_FLAGS_FORCE_RGB | WIC_FLAGS_IGNORE_SRGB` 로 로드 후 `OverrideFormat(MakeSRGB)` 로 `_SRGB` 리소스를 만들고, `DirectX::GenerateMipMaps` 로 선형 공간 필터링된 전체 밉 체인을 생성해 업로드한다. 스왑체인(`FLIP_DISCARD`) 버퍼 2장은 `R8G8B8A8_UNORM` 으로 유지하고 `m_rtvHeap` 4칸에 장면용 `_SRGB` RTV(`0~1`)와 ImGui용 `_UNORM` RTV(`2~3`)를 분리했다. `m_skyPipeline` · `m_meshPipeline` 은 `_SRGB`, ImGui는 `_UNORM` 을 쓰며 ImGui 직전에 배리어·클리어 없이 `OMSetRenderTargets` 만 전환한다.
 - **렌더 패스와 배리어**:
-  1. 스포트라이트 그림자 패스: `R32_TYPELESS` 2048² 단일 텍스처(DSV `D32_FLOAT`, SRV `R32_FLOAT` `t3`). 프레임 경계 상태는 항상 `DEPTH_WRITE` 이며, 패스 직후 `PIXEL_SHADER_RESOURCE` 로 전환했다가 `Close()` 전에 `DEPTH_WRITE` 로 되돌린다.
-  2. 스카이 패스는 깊이 테스트·쓰기를 끄고 `CULL_MODE_FRONT` 로 구 안쪽 면에 환경 큐브맵을 그린다. 하늘 VS는 카메라 뷰의 회전만 적용한다.
-  3. 메인 메시 패스는 `DEPTH_WRITE` 상태의 단일 `D32_FLOAT` 깊이 버퍼를 쓴다. Cook-Torrance 직접광 PBR과 고정 `3×3` PCF 그림자를 적용한다. 확산항에 `1/π` 를 포함하고 항별 디버그 뷰를 지원한다.
-  4. ImGui 패스: 장면 뒤(`PRESENT` 배리어 직전) 렌더링. UI 문구는 영어로 작성한다(기본 폰트 한글 미지원).
-- **현재 비어 있는 지점(3단계 해결 대상)**: 재질별 텍스처 바인딩 불가(5칸 고정 힙·단일 테이블), `Mesh` 가 `DEFAULT` 가 아닌 `UPLOAD` 힙 사용 및 정점 `tangent` 부재, 백버퍼(`R8G8B8A8_UNORM`) 직접 출력(sRGB·오프스크린 HDR·톤 매핑 부재), IBL·밉맵·창 리사이즈·펜스 지연 해제 큐·패스별 GPU 타임스탬프 미구현.
+  1. 스포트라이트 그림자 패스: `R32_TYPELESS` 2048² 단일 텍스처(DSV `D32_FLOAT`, SRV `R32_FLOAT` `t2`). 프레임 경계 상태는 항상 `DEPTH_WRITE` 이며, 패스 직후 `PIXEL_SHADER_RESOURCE` 로 전환했다가 `Close()` 전에 `DEPTH_WRITE` 로 되돌린다.
+  2. 스카이 패스는 깊이 테스트·쓰기를 끄고 `CULL_MODE_FRONT` 로 구 안쪽 면에 환경 큐브맵을 장면용 `_SRGB` RTV에 그린다. 하늘 VS는 카메라 뷰의 회전만 적용한다.
+  3. 메인 메시 패스는 `DEPTH_WRITE` 상태의 단일 `D32_FLOAT` 깊이 버퍼와 장면용 `_SRGB` RTV를 쓴다. Cook-Torrance 직접광 PBR과 고정 `3×3` PCF 그림자를 적용한다. 확산항에 `1/π` 를 포함하고 항별·`Base color` 디버그 뷰와 `Force mip 0` 토글을 지원한다.
+  4. ImGui 패스: 장면 뒤(`PRESENT` 배리어 직전) 백버퍼의 `_UNORM` RTV로 전환해 렌더링한다. UI 문구는 영어로 작성한다(기본 폰트 한글 미지원).
+- **현재 비어 있는 지점(3단계 해결 대상)**: `Mesh` 가 `DEFAULT` 가 아닌 `UPLOAD` 힙 사용 및 정점 `tangent` 부재, 펜스 기반 지연 해제 큐 부재, 오프스크린 HDR·톤 매핑 부재(선형 HDR 하늘이 `_SRGB` 백버퍼에 직접 출력돼 1 초과 값이 잘림), 패스별 GPU 타임스탬프·IBL·노멀/MR/AO/Emissive·창 리사이즈 미구현.
 
 ## 2. 다음 목표와 작업 인수인계
 
@@ -38,7 +39,7 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 | 1 | (완료 12/07) `다시 공부할 것` 핵심 점검 + GBV 배리어 실험 + 기존 장면 기준 캡처(코드 변경 없음, 캡처는 `C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-07-baseline-before-scene-split.png`) | 0.5일 | 그림자 맵 배리어 제거 시 기본 디버그 레이어와 GBV 로그 비교, 2번 회귀 비교용 캡처 확보 | 12/7주 |
 | 2 | (완료 12/07) 구 격자를 평탄한 `Scene` 데이터로 분리 + `b0` 에서 `view`·`projection` 을 패스별 `PassConstants`(`b1`)로 분리 + 상수 버퍼 증설 | 2~3일 | 장면 픽셀 일치, 드로우당 `512B` → `256B`, Debug 경고·오류 0건 | 12/7주 |
 | 3 | (완료 12/08) `cgltf` 최소 로더로 `BoxTextured` 단색 출력(메시는 기존 `UPLOAD` 경로 유지) | 2~3일 | 노드 변환·RH→LH·와인딩이 맞고 후면 컬링 상태에서 실루엣 정상 | 12/14주 |
-| 4 | 재질별 디스크립터 테이블(선형 할당) + sRGB 입력·출력 + 베이스 컬러 밉(`DirectXTex`) | 3~4일 | `BoxTextured` 색·UV가 기준 뷰어 Base Color와 일치, LOD 0 강제 토글 | 12/14주 |
+| 4 | (완료 12/08) 재질별 디스크립터 테이블(선형 할당) + sRGB 입력·출력 + 베이스 컬러 밉(`DirectXTex`) | 3~4일 | `BoxTextured` 색·UV가 기준 뷰어 Base Color와 일치, LOD 0 강제 토글 | 12/14주 |
 | 5 | `DEFAULT` 힙 메시 업로드 + 펜스 기반 지연 해제 큐 | 2~3일 | `WaitForGpu()` 없이 스테이징 회수, 4번 화면 유지, 경고 0건 | 12/21주 |
 | 6 | 패스별 GPU 타임스탬프(`ID3D12QueryHeap`, 펜스 확인 후 리드백) + `R16G16B16A16_FLOAT` HDR 오프스크린 + 톤 매핑 패스 | 3~4일 | ImGui에 패스별 ms 표시, 1을 넘는 값이 롤오프되고 ImGui 색 정상, 톤 매핑 패스 ms 측정 | 12/21주 |
 | 7 | 정점 `tangent` + 탄젠트 노멀 매핑 + MR·AO·Emissive 연결 | 3~4일 | `NormalTangentMirrorTest` 통과 후 `DamagedHelmet` 채널별 확인 | 12/28주 |
@@ -56,9 +57,9 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 
 ### 최신 인수인계 (항상 최신 1건만 덮어써서 유지)
 
-- `vcpkg.json` 에 `cgltf` 를 추가하고 Khronos 공식 `BoxTextured.gltf` · `BoxTextured0.bin` 을 `assets/models/BoxTextured/` 에 배치해 프로젝트와 필터에 등록했다. `src/Scene.cpp` (`CreateDemoScene`)와 `src/GltfLoader.*` (`LoadGltfScene`)가 모두 같은 `Scene` 타입을 반환하고, `Engine` 은 하늘 구를 `m_skyMesh` 로 분리한 뒤 시작 인자(`--scene grid|box`)로 장면을 받는다. 설계 판단과 학습 기록은 `docs/portfolio/materials.md` 에 남겼다.
-- Debug x64 빌드와 `--scene box` · 기본 구 격자 실행을 검증했다. 두 장면 모두 Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건이다. `BoxTextured` 는 `det=1, v0=(-0.5, 0.5, -0.5), n0=(0, 1, 0)` 및 후면 컬링 실루엣·세 면 명암 정상을 확인했다(`C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-08-box-textured-solid.png`). 기본 구 격자는 `2026-12-07-after-scene-split.png` 대비 ImGui FPS 표시 44픽셀 외 0픽셀 차이였다(`2026-12-08-after-gltf-grid.png`).
-- 다음은 권장 착수 순서 4번이다. 재질별 디스크립터 테이블(선형 할당), sRGB 입력·출력(장면용 `_SRGB` RTV와 ImGui용 `_UNORM` RTV 분리), `DirectXTex` 베이스 컬러 밉 체인을 붙여 `BoxTextured` 의 색·UV를 기준 뷰어 Base Color와 맞춘다.
+- 권장 착수 순서 4번을 완료했다. `CesiumLogoFlat.png` 를 `assets/models/BoxTextured/` 에 추가·등록하고, 루트 시그니처 4파라미터(공유 `t0~t2` + 재질 `t3`), 256칸 SRV 선형 할당(`4`: 1×1 흰색 기본 텍스처, `5~`: 장면 텍스처), `WIC_FLAGS_FORCE_RGB | WIC_FLAGS_IGNORE_SRGB` + `OverrideFormat(MakeSRGB)` sRGB 입력, `DirectX::GenerateMipMaps` 밉 체인, 스왑체인 `UNORM` 유지 + 장면용 `_SRGB` / ImGui용 `_UNORM` RTV 분리, `Base color` 디버그 뷰 및 `Force mip 0` 토글을 구현했다. 설계 판단과 `WIC_FLAGS_FORCE_SRGB` 디버깅 사례는 `docs/portfolio/materials.md` 에 기록했다.
+- RTX 5070 Debug x64에서 기본 디버그 레이어와 임시 GBV 모두 `--scene box` · 기본 구 격자의 Esc 정상 종료(코드 0), `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건을 확인했다. `CesiumLogoFlat.png (256x256, mips=9, srgb=yes)` · `cobblestone_albedo.png (1024x1024, mips=11, srgb=yes)`, `BoxTextured` Base Color 픽셀 0/255 오차 일치, ImGui 타이틀 바 `(41,74,122)` 유지, 원거리 바닥 ROI의 밉맵 ON 대 `Force mip 0` 차이(`71,160 / 200,000` 픽셀)를 확인했다.
+- 다음은 권장 착수 순서 5번이다. 정적 메시(`Mesh`)의 `DEFAULT` 힙 업로드(스테이징 업로드 버퍼 → `CopyBufferRegion` → 배리어)와 `WaitForGpu()` 없이 스테이징 버퍼를 회수하는 펜스 기반 지연 해제 큐를 구현하고, 4번 화면 유지와 경고 0건을 검증한다.
 
 ## 3. 다시 공부할 것 (면접 구술 체크리스트)
 

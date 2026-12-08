@@ -7,7 +7,9 @@
 #include <DirectXTex.h>
 
 #include <cstring>
+#include <iostream>
 #include <string>
+#include <utility>
 
 #include "Util.h"
 
@@ -16,28 +18,37 @@ using Microsoft::WRL::ComPtr;
 namespace {
 
 DirectX::ScratchImage LoadImageFile(const std::filesystem::path &path,
+                                    bool srgb,
                                     DirectX::TexMetadata &metadata) {
     DirectX::ScratchImage image;
-    const HRESULT hr =
-        path.extension() == L".dds"
-            ? DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE,
-                                       &metadata, image)
-            : DirectX::LoadFromWICFile(path.c_str(), DirectX::WIC_FLAGS_NONE,
-                                       &metadata, image);
-    Check(hr, ("Load texture " + path.string()).c_str());
+    if (path.extension() == L".dds") {
+        Check(DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE,
+                                       &metadata, image),
+              ("Load texture " + path.string()).c_str());
+        return image;
+    }
+
+    // 파일 메타데이터의 sRGB 청크에 의존하지 않도록 항상 UNORM RGBA로 읽고,
+    // 호출자가 sRGB 색 공간으로 지정한 텍스처만 명시적으로 _SRGB로 표시한다.
+    const DirectX::WIC_FLAGS wicFlags =
+        DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB;
+    Check(DirectX::LoadFromWICFile(path.c_str(), wicFlags, &metadata, image),
+          ("Load texture " + path.string()).c_str());
+
+    if (srgb) {
+        image.OverrideFormat(DirectX::MakeSRGB(metadata.format));
+        metadata = image.GetMetadata();
+    }
+
     return image;
 }
 
-} // namespace
-
-Texture Texture::Load(ID3D12Device *device,
-                      ID3D12GraphicsCommandList *commandList,
-                      const std::filesystem::path &path,
-                      std::vector<ComPtr<ID3D12Resource>> &uploadBuffers) {
-    DirectX::TexMetadata metadata;
-    const DirectX::ScratchImage image = LoadImageFile(path, metadata);
-
-    // 1. 기본 힙에 텍스처를 만든다. 크기, 면 수, 형식, 밉 수는 파일 정보로 지금
+ComPtr<ID3D12Resource>
+UploadScratchImage(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+                   const DirectX::ScratchImage &image,
+                   const DirectX::TexMetadata &metadata,
+                   std::vector<ComPtr<ID3D12Resource>> &uploadBuffers) {
+    // 1. 기본 힙에 텍스처를 만든다. 크기, 면 수, 형식, 밉 수는 메타데이터로 지금
     // 정해지고 메모리도 이때 잡히지만, 내용은 비어 있다. 복사 명령의 목적지로
     // 쓸 것이므로 COPY_DEST 상태로 시작한다. 큐브맵은 면 6장짜리 2D 배열이다.
     D3D12_RESOURCE_DESC desc = {};
@@ -53,12 +64,10 @@ Texture Texture::Load(ID3D12Device *device,
     D3D12_HEAP_PROPERTIES heap = {};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
-    Texture texture;
-    texture.m_isCubemap = metadata.IsCubemap();
+    ComPtr<ID3D12Resource> resource;
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                           D3D12_RESOURCE_STATE_COPY_DEST,
-                                          nullptr,
-                                          IID_PPV_ARGS(&texture.m_resource)),
+                                          nullptr, IID_PPV_ARGS(&resource)),
           "CreateCommittedResource");
 
     // 2. 서브리소스(면 × 밉)마다 업로드 버퍼 안의 위치와 줄 간격을 받는다. GPU
@@ -94,7 +103,7 @@ Texture Texture::Load(ID3D12Device *device,
     // 실행할 때 GPU가 한다.
     for (UINT i = 0; i < subresourceCount; ++i) {
         D3D12_TEXTURE_COPY_LOCATION destination = {};
-        destination.pResource = texture.m_resource.Get();
+        destination.pResource = resource.Get();
         destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         destination.SubresourceIndex = i;
 
@@ -106,17 +115,74 @@ Texture Texture::Load(ID3D12Device *device,
         commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
     }
 
-    // 4. 이후로는 픽셀 셰이더가 읽기만 하므로 용도가 바뀌는 여기서 상태를
-    // 바꾼다.
+    // 4. 이후로는 픽셀 셰이더가 읽기만 하므로 모든 서브리소스(면 × 밉)의
+    // 상태를 한 번에 PIXEL_SHADER_RESOURCE로 바꾼다.
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = texture.m_resource.Get();
+    barrier.Transition.pResource = resource.Get();
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     commandList->ResourceBarrier(1, &barrier);
 
     uploadBuffers.push_back(upload);
+    return resource;
+}
+
+} // namespace
+
+Texture Texture::Load(ID3D12Device *device,
+                      ID3D12GraphicsCommandList *commandList,
+                      const std::filesystem::path &path,
+                      std::vector<ComPtr<ID3D12Resource>> &uploadBuffers,
+                      TextureLoadOptions options) {
+    DirectX::TexMetadata metadata;
+    DirectX::ScratchImage image = LoadImageFile(path, options.srgb, metadata);
+
+    // 2D 텍스처에 밉이 없고 1×1보다 클 때만 CPU에서 전체 밉 체인을 생성한다.
+    // _SRGB 형식이면 DirectXTex가 선형 공간으로 풀어 필터링한 뒤 다시 저장한다.
+    if (options.generateMips && !metadata.IsCubemap() &&
+        metadata.mipLevels == 1 &&
+        (metadata.width > 1 || metadata.height > 1)) {
+        DirectX::ScratchImage mipChain;
+        Check(DirectX::GenerateMipMaps(image.GetImages(), image.GetImageCount(),
+                                       metadata, DirectX::TEX_FILTER_DEFAULT, 0,
+                                       mipChain),
+              "GenerateMipMaps");
+        image = std::move(mipChain);
+        metadata = image.GetMetadata();
+    }
+
+    std::cout << "Loaded texture: " << path.filename().string() << " ("
+              << metadata.width << "x" << metadata.height
+              << ", mips=" << metadata.mipLevels
+              << ", srgb=" << (DirectX::IsSRGB(metadata.format) ? "yes" : "no")
+              << ")" << std::endl;
+
+    Texture texture;
+    texture.m_isCubemap = metadata.IsCubemap();
+    texture.m_resource = UploadScratchImage(device, commandList, image,
+                                            metadata, uploadBuffers);
+    return texture;
+}
+
+Texture Texture::CreateSolidColor(
+    ID3D12Device *device, ID3D12GraphicsCommandList *commandList, uint8_t r,
+    uint8_t g, uint8_t b, uint8_t a,
+    std::vector<ComPtr<ID3D12Resource>> &uploadBuffers) {
+    DirectX::ScratchImage image;
+    Check(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1),
+          "Initialize2D");
+    uint8_t *pixel = image.GetImages()[0].pixels;
+    pixel[0] = r;
+    pixel[1] = g;
+    pixel[2] = b;
+    pixel[3] = a;
+
+    Texture texture;
+    texture.m_isCubemap = false;
+    texture.m_resource = UploadScratchImage(
+        device, commandList, image, image.GetMetadata(), uploadBuffers);
     return texture;
 }
 

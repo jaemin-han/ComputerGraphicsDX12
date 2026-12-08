@@ -6,11 +6,11 @@
 // 받는 면에 들어오는 irradiance다. 하늘빛(IBL)은 마감 뒤에 다루므로, 빛이 닿지
 // 않는 곳(그림자 포함)은 검정이다.
 
-// 루트 파라미터 1의 테이블(t0~t3) 중 t2, t3을 읽는다. t3은 그림자 패스가 이번
-// 프레임에 깊이를 쓴 그림자 맵이다. 메시 패스 전에 배리어로 PS가 읽는 상태가
-// 돼 있어야 한다.
-Texture2D groundTexture : register(t2);
-Texture2D shadowMap : register(t3);
+// 루트 파라미터 1의 공유 테이블(t0~t2)에서 그림자 맵(t2)을, 루트 파라미터
+// 3의 재질별 테이블에서 베이스 컬러 텍스처(t3)를 읽는다. 그림자 맵은 메시
+// 패스 전에 배리어로 PS가 읽는 상태가 돼 있어야 한다.
+Texture2D shadowMap : register(t2);
+Texture2D baseColorTexture : register(t3);
 SamplerState linearWrapSampler : register(s0);
 // 루트 시그니처의 그림자 맵용 정적 비교 샘플러다.
 SamplerComparisonState shadowCompareSampler : register(s1);
@@ -30,6 +30,7 @@ static const int DebugViewSpecularBrdf = 6;   // fSpec
 static const int DebugViewBrdf = 7;           // kDiffuse * fDiff + fSpec
 static const int DebugViewSpotFactor = 8;     // SpotFactor() 결과
 static const int DebugViewShadowFactor = 9;   // ShadowFactor() 결과
+static const int DebugViewBaseColor = 10;     // sRGB 디코딩된 선형 base color
 
 // 미세면 하나가 빛을 반사하는 비율 F다(Schlick 근사, 채널별 0~1). 정면 반사율
 // F0은 metallic 워크플로로 정한다. 비금속은 0.04, 금속은 albedo다. vDotH가 1이면
@@ -174,13 +175,15 @@ float4 main(PixelShaderInput input) : SV_TARGET
     float3 n = normalize(input.normalWorld);
     float3 v = normalize(eyeWorld - input.posWorld);
 
-    // 바닥은 레이 씬과 같게 월드 xz로 텍스처를 읽어, 바닥 크기와 상관없이
-    // 2단위마다 한 장씩 반복한다.
-    float3 albedo = material.albedo;
-    if (material.useAlbedoTexture)
-        albedo = groundTexture
-                     .SampleLevel(linearWrapSampler, input.posWorld.xz * 0.5f, 0)
-                     .rgb;
+    // forceMipZero가 0이면 픽셀 미분 기반 자동 밉맵을, 0이 아니면 LOD 0을 쓴다.
+    float3 baseColorSample =
+        forceMipZero == 0
+            ? baseColorTexture.Sample(linearWrapSampler, input.texcoord).rgb
+            : baseColorTexture.SampleLevel(linearWrapSampler, input.texcoord, 0)
+                  .rgb;
+    float3 albedo = material.albedo * baseColorSample;
+    if (debugView == DebugViewBaseColor)
+        return float4(albedo, 1.0f);
 
     // 광원까지의 거리는 감쇠에 쓰고, 방향은 정규화해서 BRDF에 쓴다.
     float3 toLight = spotLight.position - input.posWorld;

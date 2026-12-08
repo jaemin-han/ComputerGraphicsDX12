@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <vector>
 
 #include "Camera.h"
 #include "ConstantBuffers.h"
@@ -43,27 +44,28 @@ class Engine {
     // 나머지로 그림자와 메인에 모두 그리는 장면 항목 510개를 담을 수 있다.
     static constexpr UINT64 kConstantBufferSize = 256 * 1024;
     // 루트 시그니처의 파라미터 번호다. 0은 드로우별 b0(루트 CBV, VS와 PS),
-    // 1은 PS의 t0~t3(디스크립터 테이블), 2는 패스별 b1(루트 CBV, VS와 PS)이다.
+    // 1은 PS의 공유 테이블 t0~t2, 2는 패스별 b1(루트 CBV, VS와 PS), 3은
+    // 드로우별 재질 테이블 t3(베이스 컬러)다.
     static constexpr UINT kRootMeshConstants = 0;
-    static constexpr UINT kRootTextures = 1;
+    static constexpr UINT kRootSharedTextures = 1;
     static constexpr UINT kRootPassConstants = 2;
+    static constexpr UINT kRootMaterialTextures = 3;
 
-    // 셰이더 가시 힙의 칸 배치다. 디스크립터 테이블은 "시작 칸부터 연속 N칸"만
-    // 가리킬 수 있으므로, 셰이더가 읽는 칸을 앞에 모으고 칸 번호와 t 번호를
-    // 맞춘다.
+    // 셰이더 가시 힙의 칸 배치다. 고정 공유 칸과 ImGui 폰트 칸을 앞에 두고,
+    // 그 뒤부터 기본 흰색 텍스처와 장면별 재질 텍스처를 선형 할당한다.
     //   0: t0 irradiance   ┐
-    //   1: t1 environment  │ 테이블(루트 파라미터 1) = 0번 칸부터 kTableSize칸
-    //   2: t2 바닥          │
-    //   3: t3 그림자 맵     ┘
-    //   4: ImGui 폰트(테이블 밖, 백버퍼에 UI를 그릴 때 백엔드가 직접 가리킴)
-    // 모든 칸은 초기화 때 한 번 쓰고 다시 쓰지 않는다. 그림자 맵은 내용이
-    // 프레임마다 바뀌지만, SRV는 "어느 자원을 어떤 형식으로 읽나"만 적은
-    // 칸이라 그대로다.
-    static constexpr UINT kTextureCount = 3;
-    static constexpr UINT kShadowMapSlot = kTextureCount;
-    static constexpr UINT kTableSize = kShadowMapSlot + 1;
-    static constexpr UINT kGuiFontSlot = kTableSize;
-    static constexpr UINT kSrvHeapSize = kGuiFontSlot + 1;
+    //   1: t1 environment  │ 공유 테이블(루트 파라미터 1) = 0번부터 3칸
+    //   2: t2 그림자 맵     ┘
+    //   3: ImGui 폰트(엔진 테이블 밖, 백엔드가 직접 가리킴)
+    //   4: 1×1 흰색 기본 텍스처(재질에 텍스처가 없을 때 t3에 묶음)
+    //   5~: 장면 재질 텍스처 선형 할당(드로우별 루트 파라미터 3이 1칸 가리킴)
+    static constexpr UINT kIrradianceMapSlot = 0;
+    static constexpr UINT kEnvironmentMapSlot = 1;
+    static constexpr UINT kShadowMapSlot = 2;
+    static constexpr UINT kSharedTableSize = 3;
+    static constexpr UINT kGuiFontSlot = kSharedTableSize;
+    static constexpr UINT kLinearSrvStart = kGuiFontSlot + 1;
+    static constexpr UINT kSrvHeapSize = 256;
 
     // DSV 힙의 칸 배치다. 0은 메인 패스의 깊이 버퍼, 1은 그림자 맵이다.
     static constexpr UINT kMainDepthSlot = 0;
@@ -83,9 +85,14 @@ class Engine {
     void CreateShadowMap();
     void CreatePipeline();
     void CreateFence();
-    void LoadScene(SceneKind sceneKind);
-    void LoadTextures();
+    void LoadResources(SceneKind sceneKind);
     void CreateTextureViews();
+    // 선형 할당 구역(kLinearSrvStart 이후)에서 SRV 힙 칸 하나를 돌려준다.
+    UINT AllocateSrvSlot();
+    D3D12_CPU_DESCRIPTOR_HANDLE SrvCpuHandle(UINT slot) const;
+    D3D12_GPU_DESCRIPTOR_HANDLE SrvGpuHandle(UINT slot) const;
+    D3D12_CPU_DESCRIPTOR_HANDLE SceneRtvHandle(UINT backBufferIndex) const;
+    D3D12_CPU_DESCRIPTOR_HANDLE GuiRtvHandle(UINT backBufferIndex) const;
     // 그림자 맵에 DSV(그림자 패스가 깊이를 씀)와 SRV(메시 PS가 읽음)를 만든다.
     // 두 힙이 모두 만들어진 뒤 CreateTextureViews()가 부른다.
     void CreateShadowMapViews();
@@ -102,7 +109,7 @@ class Engine {
                     D3D12_RESOURCE_STATES after);
     void Render();
     // 호출한 패스의 b1을 사용해 장면 항목을 그린다. 하늘은 따로 그린다.
-    void DrawScene(FrameResource &frame);
+    void DrawScene(FrameResource &frame, bool bindMaterials);
     void DrawMesh(FrameResource &frame, const Mesh &mesh,
                   const MeshConstants &constants);
 
@@ -132,7 +139,7 @@ class Engine {
     ComPtr<ID3D12Resource> m_depthBuffer;
 
     // 스포트라이트 시점의 깊이를 담는 텍스처다. 그림자 패스가 DSV로 깊이를
-    // 쓰고, 같은 프레임의 메인 패스에서 메시 PS가 SRV(t3)로 읽는다. 메인 깊이
+    // 쓰고, 같은 프레임의 메인 패스에서 메시 PS가 SRV(t2)로 읽는다. 메인 깊이
     // 버퍼와 같은 이유(GPU만 읽고 쓰고, 프레임들은 한 큐에서 차례로 실행된다)로
     // 프레임이 2개 진행 중이어도 하나면 된다.
     // 상태 흐름: 만들 때 DEPTH_WRITE → 그림자 패스 뒤 PIXEL_SHADER_RESOURCE →
@@ -150,15 +157,18 @@ class Engine {
     Scene m_scene;
     Mesh m_skyMesh;
 
-    // t1(하늘), t0(하늘의 확산 조명), t2(바닥)이다. t0은 직접광 PBR로 바꾸며
-    // 읽는 셰이더가 없어졌고, IBL 단계에서 다시 쓴다.
+    // t1(하늘), t0(하늘의 확산 조명), 기본 1×1 흰색 텍스처다. t0은 직접광 PBR로
+    // 바꾸며 읽는 셰이더가 없어졌고, IBL 단계에서 다시 쓴다.
     Texture m_environmentMap;
     Texture m_irradianceMap;
-    Texture m_groundTexture;
-    // 위 텍스처와 ImGui 폰트의 SRV를 담는 셰이더 가시 힙이다. 초기화 때 한 번
-    // 쓰고 다시 쓰지 않으므로 프레임마다 나누지 않는다.
+    Texture m_defaultWhiteTexture;
+    // 위 텍스처, 장면 재질 텍스처, ImGui 폰트의 SRV를 담는 셰이더 가시 힙이다.
+    // 초기화 때 한 번 쓰고 다시 쓰지 않으므로 프레임마다 나누지 않는다.
     ComPtr<ID3D12DescriptorHeap> m_srvHeap;
     UINT m_srvDescriptorSize = 0;
+    UINT m_nextSrvSlot = kLinearSrvStart;
+    UINT m_defaultWhiteSrvSlot = 0;
+    std::vector<UINT> m_sceneTextureSrvSlots;
     // ImGui 백엔드를 초기화했으면 소멸자에서 정리한다.
     bool m_guiInitialized = false;
     // ImGui가 kGuiFontSlot 칸에 SRV를 쓰고 아직 돌려주지 않았는지다.
@@ -183,6 +193,7 @@ class Engine {
         float fallOffStart = 0.0f;
         float fallOffEnd = 20.0f;
         int debugView = 0;
+        bool forceMipZero = false;
     };
     LightingSettings m_lighting;
 

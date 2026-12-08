@@ -15,9 +15,7 @@ struct Material {
     DirectX::XMFLOAT3 albedo;
     float metallic;
     float roughness;
-    // 0이 아니면 albedo 대신 t2(바닥 텍스처)를 월드 xz로 읽는다.
-    int useAlbedoTexture;
-    float padding[2];
+    float padding[3];
 };
 
 // b0(cbuffer MeshConstants)다. 드로우 하나에 속하는 값이다. 같은 메시를 여러
@@ -59,23 +57,26 @@ struct PassConstants {
     DirectX::XMFLOAT4X4 projection;
     DirectX::XMFLOAT3 eyeWorld;
     // 0이면 최종 색, 1부터는 중간값 하나(F, D, G, kDiffuse, 확산 BRDF, 정반사
-    // BRDF, BRDF 합, 원뿔 감쇠, 그림자 계수)를 보여 준다. 번호는
+    // BRDF, BRDF 합, 원뿔 감쇠, 그림자 계수, 베이스 컬러)를 보여 준다. 번호는
     // MeshPixelShader.hlsl의 DebugView 상수와 같다.
     int debugView;
     SpotLight spotLight;
+    // 0이 아니면 베이스 컬러 텍스처를 항상 LOD 0으로 읽는다.
+    int forceMipZero;
+    float padding[3];
 };
 
 static_assert(sizeof(Material) == 2 * 16, "Must match HLSL Material.");
 static_assert(offsetof(Material, metallic) == 12);
 static_assert(offsetof(Material, roughness) == 16);
-static_assert(offsetof(Material, useAlbedoTexture) == 20);
 static_assert(sizeof(MeshConstants) == 10 * 16, "Must match HLSL b0.");
 static_assert(offsetof(MeshConstants, invTranspose) == 4 * 16);
 static_assert(offsetof(MeshConstants, material) == 8 * 16);
 static_assert(sizeof(SpotLight) == 7 * 16, "Must match HLSL SpotLight.");
 static_assert(offsetof(SpotLight, viewProj) == 3 * 16);
-static_assert(sizeof(PassConstants) == 16 * 16, "Must match HLSL b1.");
+static_assert(sizeof(PassConstants) == 17 * 16, "Must match HLSL b1.");
 static_assert(offsetof(PassConstants, projection) == 4 * 16);
 static_assert(offsetof(PassConstants, eyeWorld) == 8 * 16);
 static_assert(offsetof(PassConstants, debugView) == 8 * 16 + 12);
 static_assert(offsetof(PassConstants, spotLight) == 9 * 16);
+static_assert(offsetof(PassConstants, forceMipZero) == 16 * 16);

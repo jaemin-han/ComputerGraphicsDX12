@@ -29,6 +29,10 @@ using namespace DirectX;
 namespace {
 
 constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+// 스왑체인 버퍼는 UNORM으로 유지하고, 장면용 RTV와 sky·mesh PSO만 _SRGB로
+// 두어 선형 출력이 하드웨어 감마 인코딩되게 한다.
+constexpr DXGI_FORMAT kSceneRenderTargetFormat =
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 // 스텐실은 아직 쓰지 않는다.
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 
@@ -110,23 +114,41 @@ void Engine::Initialize(SceneKind sceneKind) {
     // 텍스처 업로드가 GPU 완료를 기다려야 해서 펜스를 먼저 만든다.
     CreateFence();
 
-    LoadScene(sceneKind);
-    LoadTextures();
+    LoadResources(sceneKind);
     CreateTextureViews();
     InitializeGui();
 
     m_lastFrameTime = std::chrono::steady_clock::now();
 }
 
-// 하늘 구는 장면 메시 배열과 분리해 두고, 선택한 장면을 같은 Scene으로 받는다.
-void Engine::LoadScene(SceneKind sceneKind) {
+// 하늘 구, 공유 텍스처, 선택 장면을 커맨드 리스트 한 번에 올리고 완료를 기다린다.
+void Engine::LoadResources(SceneKind sceneKind) {
     m_skyMesh = Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64));
+
+    FrameResource &frame = m_frames[m_frameIndex];
+    Check(frame.commandAllocator->Reset(), "ID3D12CommandAllocator::Reset");
+    Check(m_commandList->Reset(frame.commandAllocator.Get(), nullptr),
+          "ID3D12GraphicsCommandList::Reset");
+
+    // GPU가 복사를 끝낼 때까지 업로드 버퍼를 살려 두는 목록이다.
+    std::vector<ComPtr<ID3D12Resource>> uploadBuffers;
+    const std::filesystem::path folder =
+        ExecutableDirectory() / "assets" / "textures";
+    m_environmentMap = Texture::Load(
+        m_device.Get(), m_commandList.Get(), folder / "kloofendal_specular.dds",
+        uploadBuffers, {/*srgb=*/false, /*generateMips=*/false});
+    m_irradianceMap = Texture::Load(
+        m_device.Get(), m_commandList.Get(), folder / "kloofendal_diffuse.dds",
+        uploadBuffers, {/*srgb=*/false, /*generateMips=*/false});
+    m_defaultWhiteTexture = Texture::CreateSolidColor(
+        m_device.Get(), m_commandList.Get(), 255, 255, 255, 255, uploadBuffers);
 
     if (sceneKind == SceneKind::BoxTextured) {
         const std::filesystem::path modelPath =
             ExecutableDirectory() / "assets" / "models" / "BoxTextured" /
             "BoxTextured.gltf";
-        m_scene = LoadGltfScene(m_device.Get(), modelPath);
+        m_scene = LoadGltfScene(m_device.Get(), m_commandList.Get(), modelPath,
+                                uploadBuffers);
 
         // BoxTextured는 원점 중심 한 변 1 정육면체다. 앞·옆·윗 세 면의
         // 명암과 실루엣이 함께 보이도록 원점을 비스듬히 바라본다.
@@ -134,10 +156,18 @@ void Engine::LoadScene(SceneKind sceneKind) {
                           std::atan2(1.2f, std::hypot(1.6f, 2.0f)));
         m_lighting.position = {-2.0f, 2.5f, -2.5f};
         m_lighting.target = {0.0f, 0.0f, 0.0f};
-        return;
+    } else {
+        m_scene = CreateDemoScene(m_device.Get(), m_commandList.Get(),
+                                  uploadBuffers);
     }
 
-    m_scene = CreateDemoScene(m_device.Get());
+    Check(m_commandList->Close(), "Close");
+    ID3D12CommandList *commandLists[] = {m_commandList.Get()};
+    m_commandQueue->ExecuteCommandLists(1, commandLists);
+
+    // ExecuteCommandLists가 돌아온 시점에 GPU는 아직 복사 중일 수 있다. 끝날
+    // 때까지 기다린 뒤에야 업로드 버퍼를 놓아도 된다.
+    WaitForGpu();
 }
 
 int Engine::Run() {
@@ -257,8 +287,11 @@ void Engine::CreateSwapChain() {
 }
 
 void Engine::CreateRenderTargets() {
+    // 백버퍼마다 장면용(_SRGB)과 ImGui용(_UNORM) RTV를 따로 둔다.
+    // 0..kBackBufferCount-1은 장면용, kBackBufferCount..2*kBackBufferCount-1은
+    // ImGui용이다.
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-    heapDesc.NumDescriptors = kBackBufferCount;
+    heapDesc.NumDescriptors = kBackBufferCount * 2;
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     Check(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_rtvHeap)),
           "CreateDescriptorHeap");
@@ -266,14 +299,24 @@ void Engine::CreateRenderTargets() {
     m_rtvDescriptorSize = m_device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE handle =
-        m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     for (UINT i = 0; i < kBackBufferCount; ++i) {
         Check(m_swapChain->GetBuffer(i, IID_PPV_ARGS(&m_renderTargets[i])),
               "GetBuffer");
-        m_device->CreateRenderTargetView(m_renderTargets[i].Get(), nullptr,
-                                         handle);
-        handle.ptr += m_rtvDescriptorSize;
+
+        // 같은 UNORM 백버퍼에 장면용(_SRGB)과 ImGui용(_UNORM) 뷰를 각각
+        // 만든다.
+        D3D12_RENDER_TARGET_VIEW_DESC sceneRtvDesc = {};
+        sceneRtvDesc.Format = kSceneRenderTargetFormat;
+        sceneRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+
+        D3D12_RENDER_TARGET_VIEW_DESC guiRtvDesc = {};
+        guiRtvDesc.Format = kBackBufferFormat;
+        guiRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+
+        m_device->CreateRenderTargetView(m_renderTargets[i].Get(),
+                                         &sceneRtvDesc, SceneRtvHandle(i));
+        m_device->CreateRenderTargetView(m_renderTargets[i].Get(), &guiRtvDesc,
+                                         GuiRtvHandle(i));
     }
 }
 
@@ -366,7 +409,7 @@ void Engine::CreateShadowMap() {
 
 void Engine::CreatePipeline() {
     // 루트 시그니처는 셰이더가 받는 인자 목록이다.
-    D3D12_ROOT_PARAMETER rootParameters[3] = {};
+    D3D12_ROOT_PARAMETER rootParameters[4] = {};
 
     // 0: 드로우별 b0. 드로우마다 바뀌므로, 디스크립터를 거치지 않고 GPU
     // 주소를 바로 넘기는 루트 CBV로 둔다. VS가 행렬을, PS가 재질을 읽으므로
@@ -377,22 +420,20 @@ void Engine::CreatePipeline() {
     meshConstants.Descriptor.RegisterSpace = 0;
     meshConstants.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    // 1: PS의 t0~t3. 텍스처는 view가 있어야 읽을 수 있으므로 힙의 칸을
-    // 가리키는 디스크립터 테이블로 둔다. 모든 드로우가 같은 네 장(텍스처 세
-    // 장과 그림자 맵)을 쓰므로 연속 4칸을 테이블 하나로 묶는다. 힙 칸 번호와
-    // t 번호가 같다(Engine.h의 칸 배치).
-    D3D12_DESCRIPTOR_RANGE textureRange = {};
-    textureRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    textureRange.NumDescriptors = kTableSize;
-    textureRange.BaseShaderRegister = 0; // t0
-    textureRange.RegisterSpace = 0;
-    textureRange.OffsetInDescriptorsFromTableStart = 0;
+    // 1: PS의 공유 테이블 t0~t2(irradiance, environment, shadowMap). 프레임마다
+    // 한 번만 묶는다.
+    D3D12_DESCRIPTOR_RANGE sharedRange = {};
+    sharedRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    sharedRange.NumDescriptors = kSharedTableSize;
+    sharedRange.BaseShaderRegister = 0; // t0
+    sharedRange.RegisterSpace = 0;
+    sharedRange.OffsetInDescriptorsFromTableStart = 0;
 
-    D3D12_ROOT_PARAMETER &textures = rootParameters[kRootTextures];
-    textures.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    textures.DescriptorTable.NumDescriptorRanges = 1;
-    textures.DescriptorTable.pDescriptorRanges = &textureRange;
-    textures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_PARAMETER &sharedTextures = rootParameters[kRootSharedTextures];
+    sharedTextures.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    sharedTextures.DescriptorTable.NumDescriptorRanges = 1;
+    sharedTextures.DescriptorTable.pDescriptorRanges = &sharedRange;
+    sharedTextures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     // 2: 패스별 b1. VS가 행렬을, 메인 PS가 조명과 디버그 값을 읽는다.
     D3D12_ROOT_PARAMETER &passConstants = rootParameters[kRootPassConstants];
@@ -400,6 +441,22 @@ void Engine::CreatePipeline() {
     passConstants.Descriptor.ShaderRegister = 1; // b1
     passConstants.Descriptor.RegisterSpace = 0;
     passConstants.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    // 3: 드로우별 재질 테이블 t3(baseColorTexture). 선형 할당된 SRV 칸 하나를
+    // 가리킨다.
+    D3D12_DESCRIPTOR_RANGE materialRange = {};
+    materialRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    materialRange.NumDescriptors = 1;
+    materialRange.BaseShaderRegister = 3; // t3
+    materialRange.RegisterSpace = 0;
+    materialRange.OffsetInDescriptorsFromTableStart = 0;
+
+    D3D12_ROOT_PARAMETER &materialTextures =
+        rootParameters[kRootMaterialTextures];
+    materialTextures.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    materialTextures.DescriptorTable.NumDescriptorRanges = 1;
+    materialTextures.DescriptorTable.pDescriptorRanges = &materialRange;
+    materialTextures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
     // 바꿀 일이 없는 샘플러라 루트 시그니처에 정적 샘플러로 넣는다. 샘플러
     // 힙과 바인딩 호출이 필요 없다.
@@ -485,14 +542,14 @@ void Engine::CreatePipeline() {
     sky.depthEnable = false;
     m_skyPipeline =
         CreateGraphicsPipeline(m_device.Get(), m_rootSignature.Get(),
-                               kBackBufferFormat, kDepthFormat, sky);
+                               kSceneRenderTargetFormat, kDepthFormat, sky);
 
     PipelineSettings mesh;
     mesh.vertexShader = "MeshVertexShader.cso";
     mesh.pixelShader = "MeshPixelShader.cso";
     m_meshPipeline =
         CreateGraphicsPipeline(m_device.Get(), m_rootSignature.Get(),
-                               kBackBufferFormat, kDepthFormat, mesh);
+                               kSceneRenderTargetFormat, kDepthFormat, mesh);
 }
 
 void Engine::CreateFence() {
@@ -505,67 +562,76 @@ void Engine::CreateFence() {
         Check(HRESULT_FROM_WIN32(GetLastError()), "CreateEvent");
 }
 
-void Engine::LoadTextures() {
-    // 업로드는 초기화 때 한 번에 한다. 커맨드 리스트를 열어 텍스처마다 복사와
-    // 배리어를 기록하고, 제출한 뒤 GPU가 끝낼 때까지 기다린다.
-    FrameResource &frame = m_frames[m_frameIndex];
-    Check(frame.commandAllocator->Reset(), "ID3D12CommandAllocator::Reset");
-    Check(m_commandList->Reset(frame.commandAllocator.Get(), nullptr),
-          "ID3D12GraphicsCommandList::Reset");
-
-    // GPU가 복사를 끝낼 때까지 업로드 버퍼를 살려 두는 목록이다.
-    std::vector<ComPtr<ID3D12Resource>> uploadBuffers;
-    const std::filesystem::path folder =
-        ExecutableDirectory() / "assets" / "textures";
-    m_environmentMap =
-        Texture::Load(m_device.Get(), m_commandList.Get(),
-                      folder / "kloofendal_specular.dds", uploadBuffers);
-    m_irradianceMap =
-        Texture::Load(m_device.Get(), m_commandList.Get(),
-                      folder / "kloofendal_diffuse.dds", uploadBuffers);
-    m_groundTexture =
-        Texture::Load(m_device.Get(), m_commandList.Get(),
-                      folder / "cobblestone_albedo.png", uploadBuffers);
-
-    Check(m_commandList->Close(), "Close");
-    ID3D12CommandList *commandLists[] = {m_commandList.Get()};
-    m_commandQueue->ExecuteCommandLists(1, commandLists);
-
-    // ExecuteCommandLists가 돌아온 시점에 GPU는 아직 복사 중일 수 있다. 끝날
-    // 때까지 기다린 뒤에야 업로드 버퍼를 놓아도 된다.
-    WaitForGpu();
-}
-
 void Engine::CreateTextureViews() {
     // 셰이더가 실행 중에 읽는 칸이라 SHADER_VISIBLE 힙이어야 한다. RTV, DSV
     // 힙과 달리 GPU 핸들로도 가리킬 수 있다.
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-    // 마지막 칸(kGuiFontSlot)은 ImGui가 폰트 SRV를 쓴다.
     heapDesc.NumDescriptors = kSrvHeapSize;
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     Check(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_srvHeap)),
           "CreateDescriptorHeap");
 
-    // 테이블이 t0부터 연속 칸을 읽으므로 레지스터 순서대로 칸을 채운다. 칸
-    // 번호가 곧 t 번호다.
     m_srvDescriptorSize = m_device->GetDescriptorHandleIncrementSize(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+    // 0~2번은 공유 테이블(t0~t2)이다.
+    m_irradianceMap.CreateShaderResourceView(m_device.Get(),
+                                             SrvCpuHandle(kIrradianceMapSlot));
+    m_environmentMap.CreateShaderResourceView(
+        m_device.Get(), SrvCpuHandle(kEnvironmentMapSlot));
+    CreateShadowMapViews();
+
+    // 3번(kGuiFontSlot)은 ImGui가 사용하고, 4번(kLinearSrvStart)부터 기본 흰색
+    // 텍스처와 장면 재질 텍스처를 선형 할당한다.
+    m_nextSrvSlot = kLinearSrvStart;
+    m_defaultWhiteSrvSlot = AllocateSrvSlot();
+    m_defaultWhiteTexture.CreateShaderResourceView(
+        m_device.Get(), SrvCpuHandle(m_defaultWhiteSrvSlot));
+
+    m_sceneTextureSrvSlots.clear();
+    m_sceneTextureSrvSlots.reserve(m_scene.textures.size());
+    for (const Texture &texture : m_scene.textures) {
+        const UINT slot = AllocateSrvSlot();
+        texture.CreateShaderResourceView(m_device.Get(), SrvCpuHandle(slot));
+        m_sceneTextureSrvSlots.push_back(slot);
+    }
+}
+
+UINT Engine::AllocateSrvSlot() {
+    if (m_nextSrvSlot >= kSrvHeapSize)
+        throw std::runtime_error("SRV descriptor heap capacity exceeded.");
+    return m_nextSrvSlot++;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Engine::SrvCpuHandle(UINT slot) const {
     D3D12_CPU_DESCRIPTOR_HANDLE handle =
         m_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    const Texture *textures[kTextureCount] = {
-        &m_irradianceMap,  // t0
-        &m_environmentMap, // t1
-        &m_groundTexture,  // t2
-    };
-    for (const Texture *texture : textures) {
-        texture->CreateShaderResourceView(m_device.Get(), handle);
-        handle.ptr += m_srvDescriptorSize;
-    }
+    handle.ptr += SIZE_T(slot) * m_srvDescriptorSize;
+    return handle;
+}
 
-    // t3(kShadowMapSlot)은 그림자 맵이다. DSV 힙도 이미 있으므로 두 뷰를 함께
-    // 만든다.
-    CreateShadowMapViews();
+D3D12_GPU_DESCRIPTOR_HANDLE Engine::SrvGpuHandle(UINT slot) const {
+    D3D12_GPU_DESCRIPTOR_HANDLE handle =
+        m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+    handle.ptr += UINT64(slot) * m_srvDescriptorSize;
+    return handle;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE
+Engine::SceneRtvHandle(UINT backBufferIndex) const {
+    D3D12_CPU_DESCRIPTOR_HANDLE handle =
+        m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr += SIZE_T(backBufferIndex) * m_rtvDescriptorSize;
+    return handle;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE Engine::GuiRtvHandle(UINT backBufferIndex) const {
+    D3D12_CPU_DESCRIPTOR_HANDLE handle =
+        m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    handle.ptr +=
+        SIZE_T(kBackBufferCount + backBufferIndex) * m_rtvDescriptorSize;
+    return handle;
 }
 
 // 그림자 맵 자원(m_shadowMap)은 CreateShadowMap()이 R32_TYPELESS로 만들었다.
@@ -578,17 +644,15 @@ void Engine::CreateTextureViews() {
 // 디스크립터는 참조 카운트가 없는 바이트라, 칸을 써도 자원을 붙잡지 않는다.
 // m_shadowMap이 엔진과 수명이 같아서 문제가 없다.
 void Engine::CreateShadowMapViews() {
-    // SRV: 메시 PS가 t3에서 float 하나로 읽을 때의 해석이다.
+    // SRV: 메시 PS가 t2에서 float 하나로 읽을 때의 해석이다.
     D3D12_SHADER_RESOURCE_VIEW_DESC desc = {};
     desc.Format = DXGI_FORMAT_R32_FLOAT;
     desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     desc.Texture2D.MipLevels = 1;
 
-    D3D12_CPU_DESCRIPTOR_HANDLE srv =
-        m_srvHeap->GetCPUDescriptorHandleForHeapStart();
-    srv.ptr += SIZE_T(kShadowMapSlot) * m_srvDescriptorSize;
-    m_device->CreateShaderResourceView(m_shadowMap.Get(), &desc, srv);
+    m_device->CreateShaderResourceView(m_shadowMap.Get(), &desc,
+                                       SrvCpuHandle(kShadowMapSlot));
 
     // DSV: 그림자 패스가 깊이를 쓸 때의 해석이다.
     D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc = {};
@@ -686,7 +750,8 @@ void Engine::BuildGui() {
     ImGui::Combo("View", &lighting.debugView,
                  "Final\0F (Fresnel)\0D (GGX)\0G (Smith)\0kDiffuse\0"
                  "Diffuse BRDF\0Specular BRDF\0BRDF\0Spot factor\0"
-                 "Shadow factor\0");
+                 "Shadow factor\0Base color\0");
+    ImGui::Checkbox("Force mip 0", &lighting.forceMipZero);
     ImGui::DragFloat3("Light position", &lighting.position.x, 0.02f);
     ImGui::DragFloat3("Light target", &lighting.target.x, 0.02f);
     ImGui::ColorEdit3("Light color", &lighting.color.x);
@@ -798,15 +863,14 @@ void Engine::Render() {
     // 번 묶는다(ImGui 백엔드는 자기 것을 묶으므로 맨 마지막에 그린다).
     m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
 
-    // 텍스처 테이블은 모든 드로우가 같으므로 프레임마다 한 번만 설정한다.
-    // 테이블은 묶인 셰이더 가시 힙 안의 칸을 가리키므로 힙을 먼저 묶는다.
-    // 그림자 패스 동안 t3의 그림자 맵은 아직 깊이를 쓰는 상태지만, 그림자
-    // 패스의 셰이더가 t3을 읽지 않으면 테이블이 그 칸을 가리키기만 해서는
-    // 문제가 없다. 상태가 맞아야 하는 때는 셰이더가 실제로 읽는 드로우다.
+    // 공유 텍스처 테이블(t0~t2)은 모든 드로우가 같으므로 프레임마다 한 번만
+    // 묶는다. 테이블은 묶인 셰이더 가시 힙 안의 칸을 가리키므로 힙을 먼저
+    // 묶는다. 그림자 패스 동안 t2의 그림자 맵은 아직 깊이를 쓰는 상태지만,
+    // 그림자 패스에는 PS가 없으므로 상태가 맞아야 하는 때는 메인 메시 드로우다.
     ID3D12DescriptorHeap *heaps[] = {m_srvHeap.Get()};
     m_commandList->SetDescriptorHeaps(1, heaps);
     m_commandList->SetGraphicsRootDescriptorTable(
-        kRootTextures, m_srvHeap->GetGPUDescriptorHandleForHeapStart());
+        kRootSharedTextures, SrvGpuHandle(kIrradianceMapSlot));
     m_commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     const XMVECTOR eye = m_camera.Position();
@@ -863,10 +927,10 @@ void Engine::Render() {
         frame.WriteConstants(&shadowPass, sizeof(shadowPass));
     m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
                                                      shadowPassAddress);
-    DrawScene(frame);
+    DrawScene(frame, /*bindMaterials=*/false);
 
     // 그림자 맵을 쓰기에서 읽기로 바꾼다. 위 그림자 패스가 깊이를 다 쓴 뒤,
-    // 아래 메시 PS가 t3으로 읽기 전이다. DX11은 같은 텍스처를 DSV에서 풀고
+    // 아래 메시 PS가 t2로 읽기 전이다. DX11은 같은 텍스처를 DSV에서 풀고
     // SRV로 묶기만 하면 런타임이 위험을 알아서 막았다(13.4 [읽기 5]). DX12는
     // 앱이 배리어로 알린다.
     Transition(m_shadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
@@ -877,9 +941,9 @@ void Engine::Render() {
     Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
                D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv =
-        m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    rtv.ptr += SIZE_T(m_backBufferIndex) * m_rtvDescriptorSize;
+    const D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv =
+        SceneRtvHandle(m_backBufferIndex);
+    const D3D12_CPU_DESCRIPTOR_HANDLE guiRtv = GuiRtvHandle(m_backBufferIndex);
 
     D3D12_CPU_DESCRIPTOR_HANDLE dsv =
         m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -887,10 +951,10 @@ void Engine::Render() {
 
     // 깊이는 가장 먼 값(1.0)으로 지워서, 처음 그리는 픽셀은 항상 통과하게 한다.
     const float clearColor[] = {0.0f, 0.2f, 0.4f, 1.0f};
-    m_commandList->ClearRenderTargetView(rtv, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(sceneRtv, clearColor, 0, nullptr);
     m_commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0,
                                          0, nullptr);
-    m_commandList->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    m_commandList->OMSetRenderTargets(1, &sceneRtv, FALSE, &dsv);
 
     const D3D12_VIEWPORT viewport = {
         0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight),
@@ -916,6 +980,7 @@ void Engine::Render() {
     spot.spotPower = m_lighting.spotPower;
     XMStoreFloat4x4(&spot.viewProj,
                     XMMatrixTranspose(lightView * lightProjection));
+    cameraPass.forceMipZero = m_lighting.forceMipZero ? 1 : 0;
     const D3D12_GPU_VIRTUAL_ADDRESS cameraPassAddress =
         frame.WriteConstants(&cameraPass, sizeof(cameraPass));
     m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
@@ -928,12 +993,16 @@ void Engine::Render() {
     DrawMesh(frame, m_skyMesh,
              MakeMeshConstants(XMMatrixScaling(10.0f, 10.0f, 10.0f)));
 
-    // 구 격자와 바닥. 깊이 테스트가 있어서 그리는 순서와 상관없이 카메라에
-    // 가까운 것이 남는다. 하늘은 깊이를 쓰지 않았으므로 깊이 버퍼는 클리어 값
-    // 그대로이고, 이 메시들은 하늘 위에 덮인다. 메시 PS가 그림자 맵(t3)을
-    // 읽는 것은 여기서부터다.
+    // 구 격자와 바닥(또는 glTF 장면). 깊이 테스트가 있어서 그리는 순서와
+    // 상관없이 카메라에 가까운 것이 남는다. 하늘은 깊이를 쓰지 않았으므로 깊이
+    // 버퍼는 클리어 값 그대로이고, 이 메시들은 하늘 위에 덮인다. 메시 PS가
+    // 그림자 맵(t2)과 재질 텍스처(t3)를 읽는 것은 여기서부터다.
     m_commandList->SetPipelineState(m_meshPipeline.Get());
-    DrawScene(frame);
+    DrawScene(frame, /*bindMaterials=*/true);
+
+    // ImGui는 sRGB 색을 출력하므로 같은 백버퍼의 _UNORM RTV로 뷰만 바꾼다.
+    // 리소스 상태(RENDER_TARGET)는 그대로라 배리어와 클리어가 필요 없다.
+    m_commandList->OMSetRenderTargets(1, &guiRtv, FALSE, &dsv);
 
     // UI는 장면 위에 마지막으로 그린다. 백엔드는 자기 PSO, 루트 시그니처,
     // 테이블을 묶으므로 이 뒤에 장면을 더 그리려면 엔진 것을 다시 묶어야 한다.
@@ -970,8 +1039,19 @@ void Engine::Render() {
     m_frameIndex = (m_frameIndex + 1) % kFrameCount;
 }
 
-void Engine::DrawScene(FrameResource &frame) {
+void Engine::DrawScene(FrameResource &frame, bool bindMaterials) {
     for (const SceneItem &item : m_scene.items) {
+        if (bindMaterials) {
+            // 재질에 텍스처가 없으면 1×1 흰색 기본 텍스처 칸을 묶어 셰이더
+            // 샘플링 경로를 통일한다.
+            const UINT materialSlot =
+                item.baseColorTextureIndex == kNoTexture
+                    ? m_defaultWhiteSrvSlot
+                    : m_sceneTextureSrvSlots[item.baseColorTextureIndex];
+
+            m_commandList->SetGraphicsRootDescriptorTable(
+                kRootMaterialTextures, SrvGpuHandle(materialSlot));
+        }
         const Mesh &mesh = m_scene.meshes[item.meshIndex];
         const XMMATRIX world = XMLoadFloat4x4(&item.world);
         DrawMesh(frame, mesh, MakeMeshConstants(world, item.material));

@@ -11,6 +11,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,7 @@ struct GltfDocument {
 struct PrimitiveEntry {
     std::size_t meshIndex = 0;
     Material material = {};
+    std::size_t baseColorTextureIndex = kNoTexture;
 };
 
 const char *ResultToString(cgltf_result result) {
@@ -138,7 +140,6 @@ Material ReadPrimitiveMaterial(const cgltf_material *gltfMaterial) {
     material.albedo = {0.8f, 0.8f, 0.8f};
     material.metallic = 0.0f;
     material.roughness = 0.8f;
-    material.useAlbedoTexture = 0;
 
     if (gltfMaterial && gltfMaterial->has_pbr_metallic_roughness) {
         const cgltf_pbr_metallic_roughness &pbr =
@@ -149,6 +150,34 @@ Material ReadPrimitiveMaterial(const cgltf_material *gltfMaterial) {
         material.roughness = pbr.roughness_factor;
     }
     return material;
+}
+
+std::size_t LoadBaseColorTexture(
+    ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+    const std::filesystem::path &gltfDirectory,
+    const cgltf_material *gltfMaterial,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> &uploadBuffers,
+    std::unordered_map<const cgltf_image *, std::size_t> &cache, Scene &scene) {
+    if (!gltfMaterial || !gltfMaterial->has_pbr_metallic_roughness)
+        return kNoTexture;
+
+    const cgltf_texture *texture =
+        gltfMaterial->pbr_metallic_roughness.base_color_texture.texture;
+    if (!texture || !texture->image || !texture->image->uri)
+        return kNoTexture;
+
+    const cgltf_image *image = texture->image;
+    const auto found = cache.find(image);
+    if (found != cache.end())
+        return found->second;
+
+    const std::filesystem::path imagePath = gltfDirectory / image->uri;
+    const std::size_t textureIndex = scene.textures.size();
+    scene.textures.push_back(
+        Texture::Load(device, commandList, imagePath, uploadBuffers,
+                      {/*srgb=*/true, /*generateMips=*/true}));
+    cache.emplace(image, textureIndex);
+    return textureIndex;
 }
 
 // glTF 정점(위치·법선)과 삼각형 인덱스를 LH + CW 규약으로 정규화한다.
@@ -210,6 +239,7 @@ void AppendNodeItems(
             item.meshIndex = entry.meshIndex;
             XMStoreFloat4x4(&item.world, worldLh);
             item.material = entry.material;
+            item.baseColorTextureIndex = entry.baseColorTextureIndex;
             items.push_back(item);
         }
     }
@@ -222,7 +252,10 @@ void AppendNodeItems(
 
 } // namespace
 
-Scene LoadGltfScene(ID3D12Device *device, const std::filesystem::path &path) {
+Scene LoadGltfScene(
+    ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+    const std::filesystem::path &path,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> &uploadBuffers) {
     const std::string pathString = path.string();
     const cgltf_options options = {};
 
@@ -250,6 +283,8 @@ Scene LoadGltfScene(ID3D12Device *device, const std::filesystem::path &path) {
     }
 
     Scene scene;
+    const std::filesystem::path gltfDirectory = path.parent_path();
+    std::unordered_map<const cgltf_image *, std::size_t> baseColorCache;
     std::vector<std::vector<PrimitiveEntry>> meshPrimitives(
         document.data->meshes_count);
     bool hasFirstVertex = false;
@@ -272,6 +307,9 @@ Scene LoadGltfScene(ID3D12Device *device, const std::filesystem::path &path) {
             PrimitiveEntry entry;
             entry.meshIndex = scene.meshes.size();
             entry.material = ReadPrimitiveMaterial(primitive.material);
+            entry.baseColorTextureIndex = LoadBaseColorTexture(
+                device, commandList, gltfDirectory, primitive.material,
+                uploadBuffers, baseColorCache, scene);
             scene.meshes.push_back(Mesh::Create(device, meshData));
             meshPrimitives[meshIndex].push_back(entry);
         }
@@ -289,8 +327,8 @@ Scene LoadGltfScene(ID3D12Device *device, const std::filesystem::path &path) {
     }
 
     std::cout << "Loaded glTF: " << path.filename().string() << " ("
-              << scene.meshes.size() << " meshes, " << scene.items.size()
-              << " items)" << std::endl;
+              << scene.meshes.size() << " meshes, " << scene.textures.size()
+              << " textures, " << scene.items.size() << " items)" << std::endl;
     if (hasFirstVertex && !scene.items.empty()) {
         const XMMATRIX world = XMLoadFloat4x4(&scene.items[0].world);
         const XMMATRIX invTranspose =

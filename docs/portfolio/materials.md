@@ -254,3 +254,20 @@ RTX 5070에서 PIX 2610.28로 해상도별 GPU 캡처 한 프레임을 재생했
 - 검증 결과(RTX 5070, Debug x64):
   - `--scene box`: `Loaded glTF: BoxTextured.gltf (1 meshes, 1 items)`, `det=1, v0=(-0.5, 0.5, -0.5), n0=(0, 1, 0)` 확인. Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건. 캡처는 `C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-08-box-textured-solid.png` 와 `docs/portfolio/images/2026-12-08-gltf-box-textured-solid.png` 다.
   - 기본 구 격자: Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건. 1920×1080 캡처(`C:\Jaemin\_captures\ComputerGraphicsDX12\2026-12-08-after-gltf-grid.png`)를 기준 캡처(`2026-12-07-after-scene-split.png`)와 RGB 비교한 결과 ImGui FPS 표시 영역 44픽셀 외 차이는 0픽셀이었다.
+
+### 12/08 재질별 디스크립터 테이블·sRGB 입출력·DirectXTex 밉 체인
+
+- 화면: [BoxTextured 최종](images/2026-12-08-gltf-box-textured.png) · [BoxTextured Base Color](images/2026-12-08-gltf-box-textured-basecolor.png) · [구 격자 sRGB](images/2026-12-08-sphere-grid-srgb.png). 공식 `CesiumLogoFlat.png` (`256×256`, 8비트 인덱스 PNG)을 `assets/models/BoxTextured/` 에 추가해 세 면의 UV 방향·색이 기준 뷰어 Base Color와 일치하고, ImGui 색은 이전과 동일하게 유지된다.
+- 고른 안(루트 시그니처와 SRV 힙 선형 할당): 루트 파라미터를 4개(`0: b0`, `1: 공유 t0~t2`, `2: b1`, `3: 재질 t3`)로 나누고, 256칸 `m_srvHeap` 을 `0~2` 공유(`irradiance`, `environment`, `shadowMap`) → `3` ImGui 폰트 → `4~` 선형 할당(`AllocateSrvSlot()`, `4` 번 1×1 흰색 기본 텍스처, `5~` 장면 텍스처)으로 배치했다. 텍스처 없는 재질은 4번 칸(1×1 흰색)을 묶고 셰이더에서 `useAlbedoTexture` 분기를 제거해 `material.albedo * baseColorTexture` 로 통일했다. 버린 안: ImGui 폰트를 공유 테이블 중간에 두기(연속 테이블 불가), 재질 수만큼 `t` 레지스터를 늘리기(힙 칸과 레지스터 혼동), 텍스처 없는 재질에서 테이블 미바인딩(디버그 레이어 미초기화 테이블 오류).
+- 고른 안(sRGB 입력과 CPU 밉 생성): `Texture::Load` 가 호출자로부터 `TextureLoadOptions{srgb, generateMips}` 를 받아 `WIC_FLAGS_FORCE_RGB | WIC_FLAGS_IGNORE_SRGB` 로 일관되게 `R8G8B8A8_UNORM` 로드 후 `srgb` 면 `OverrideFormat(MakeSRGB)` 를 적용하고, 2D·`mipLevels == 1`·1×1 초과일 때 `DirectX::GenerateMipMaps(..., TEX_FILTER_DEFAULT, 0, mipChain)` 으로 선형 공간 필터링된 전체 밉 체인을 생성한다. 기존 `GetCopyableFootprints` · `CopyTextureRegion` 루프, `D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES` 배리어, `CreateShaderResourceView` 의 `resourceDesc.MipLevels` 가 다중 밉 서브리소스를 그대로 처리한다. 버린 안: 정적 텍스처 자원을 `TYPELESS` 로 만들고 뷰에서만 `_SRGB` 지정하기(CPU 밉 생성 시 어차피 `Load` 가 `srgb` 여부를 알아야 해서 진실 공급원이 둘로 쪼개짐; UAV+SRV처럼 다중 뷰가 실제 필요할 때만 `TYPELESS` 사용).
+- 고른 안(sRGB 출력과 RTV 분리): `FLIP_DISCARD` 스왑체인 버퍼 2장은 `R8G8B8A8_UNORM` 그대로 두고, `m_rtvHeap` 을 4칸으로 늘려 백버퍼마다 장면용 `R8G8B8A8_UNORM_SRGB` RTV(`0~1`)와 ImGui용 `R8G8B8A8_UNORM` RTV(`2~3`)를 따로 만들었다. `m_skyPipeline` · `m_meshPipeline` 은 `_SRGB`, ImGui는 `_UNORM` 을 쓰며 `DrawScene()` 뒤 ImGui 직전에 배리어·클리어 없이 `OMSetRenderTargets` 만 전환한다.
+- 처음 틀렸다가 바로잡은 판단·디버깅 사례:
+  - 힙 칸 번호와 셰이더 `t` 레지스터를 섞어 광원·재질별로 `t` 번호를 100개씩 비우는 안을 떠올렸다. 셰이더 `t` 레지스터는 한 드로우가 동시에 읽는 슬롯 수만 있으면 되고, 광원 그림자가 늘어도 `Texture2DArray` 나 Shadow Atlas로 `t2` 1칸을 유지함을 정리했다.
+  - `m_skyPipeline` 의 `RTVFormats[0]` 을 입력 큐브맵 형식(`RGBA16F`)으로 답했다. PSO의 `RTVFormats[0]` 은 입력 텍스처가 아니라 출력 RTV 형식(`R8G8B8A8_UNORM_SRGB`)과 짝을 맞춰야 한다.
+  - **DirectXTex `WIC_FLAGS_FORCE_SRGB` 함정**: `LoadFromWICFile` 에 `WIC_FLAGS_FORCE_SRGB` 를 넘겼더니 두 PNG 모두 `srgb=no` 로 로드돼 이중 감마가 걸렸다. `DirectXTex.h` 확인 결과 `WIC_FLAGS_FORCE_SRGB` 는 저장(`SaveToWICFile`) 전용 플래그였고, `WIC_FLAGS_FORCE_RGB | WIC_FLAGS_IGNORE_SRGB` 로드 후 `OverrideFormat(MakeSRGB)` 로 해결했다.
+  - `MeshPixelShader.hlsl` 에서 `forceMipZero == 0` 삼항 분기를 반대로 써서 기본 실행에서 밉맵이 꺼지는 버그와 `GenerateMipMaps` 의 1×1·큐브맵 가드 및 `Check` 누락을 diff 리뷰로 잡았다.
+- 검증 결과(RTX 5070, Debug x64):
+  - 기본 디버그 레이어와 임시 GBV(`kEnableGpuBasedValidation = true`) 모두 `--scene box` · 기본 구 격자에서 Esc 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건(flip 모델 `_SRGB` RTV 허용 확인).
+  - 콘솔 로그 확인: `CesiumLogoFlat.png (256x256, mips=9, srgb=yes)`, `cobblestone_albedo.png (1024x1024, mips=11, srgb=yes)`.
+  - `BoxTextured` Base Color 뷰 픽셀을 원본 `CesiumLogoFlat.png` 와 비교한 결과 회색 `(220,220,220)` · 하늘색 `(108,173,223)` · 초록 `(92,135,39)` 모두 0/255 오차로 일치했고, ImGui 타이틀 바는 sRGB 전환 전후 모두 `(41,74,122)` 로 0/255 오차였다.
+  - 구 격자 원거리 바닥 ROI(`1000×200`)에서 밉맵 ON(`2026-12-08-sphere-grid-srgb.png`)과 `Force mip 0` (`2026-12-08-sphere-grid-srgb-force-mip0.png`) 비교 시 `71,160 / 200,000` 픽셀 차이(`maxRGBSumDiff = 129`, `avgChannelDiff = 1.231`)를 확인했다.

@@ -3,12 +3,15 @@
 #include <DirectXMath.h>
 
 #include "Geometry.h"
+#include "Util.h"
 
 using namespace DirectX;
 
 namespace {
 
 constexpr float kGroundHalfExtent = 5.0f;
+// 바닥은 한 변 10단위이며, 2단위마다 텍스처가 한 장 반복되도록 UV를 5배 한다.
+constexpr float kGroundUvRepeat = kGroundHalfExtent;
 const XMFLOAT3 kGroundCenter = {0.0f, 0.0f, 5.0f};
 
 // 재질 구 격자다. 바닥 위에 두 줄로 늘어놓아 구마다 바로 옆 바닥에 그림자가
@@ -31,13 +34,27 @@ const GridRow kGridRows[] = {
 
 } // namespace
 
-Scene CreateDemoScene(ID3D12Device *device) {
+Scene CreateDemoScene(
+    ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> &uploadBuffers) {
     Scene scene;
 
     const std::size_t sphereMeshIndex = scene.meshes.size();
     scene.meshes.push_back(Mesh::Create(device, MakeSphere(1.0f, 96, 64)));
+
+    MeshData groundMesh = MakeSquare();
+    for (Vertex &vertex : groundMesh.vertices) {
+        vertex.texcoord.x *= kGroundUvRepeat;
+        vertex.texcoord.y *= kGroundUvRepeat;
+    }
     const std::size_t groundMeshIndex = scene.meshes.size();
-    scene.meshes.push_back(Mesh::Create(device, MakeSquare()));
+    scene.meshes.push_back(Mesh::Create(device, groundMesh));
+
+    const std::size_t groundTextureIndex = scene.textures.size();
+    scene.textures.push_back(Texture::Load(
+        device, commandList,
+        ExecutableDirectory() / "assets" / "textures" / "cobblestone_albedo.png",
+        uploadBuffers, {/*srgb=*/true, /*generateMips=*/true}));
 
     for (const GridRow &row : kGridRows) {
         for (int column = 0; column < kGridColumns; ++column) {
@@ -53,6 +70,7 @@ Scene CreateDemoScene(ID3D12Device *device) {
             item.material.albedo = row.albedo;
             item.material.metallic = row.metallic;
             item.material.roughness = float(column) / (kGridColumns - 1);
+            item.baseColorTextureIndex = kNoTexture;
             scene.items.push_back(item);
         }
     }
@@ -68,7 +86,7 @@ Scene CreateDemoScene(ID3D12Device *device) {
     XMStoreFloat4x4(&ground.world, groundWorld);
     ground.material.albedo = {1.0f, 1.0f, 1.0f};
     ground.material.roughness = 1.0f;
-    ground.material.useAlbedoTexture = 1;
+    ground.baseColorTextureIndex = groundTextureIndex;
     scene.items.push_back(ground);
 
     return scene;
