@@ -140,8 +140,12 @@ void Engine::LoadResources(SceneKind sceneKind) {
     m_irradianceMap = Texture::Load(
         m_device.Get(), m_commandList.Get(), folder / "kloofendal_diffuse.dds",
         uploadBuffers, {/*srgb=*/false, /*generateMips=*/false});
+    // 기본 흰색은 baseColorTexture가 없는 재질의 t3 칸을 대신 채우므로 실제
+    // 베이스 컬러 텍스처와 같은 _SRGB로 만든다. 255는 어느 쪽으로 읽어도
+    // 1.0이라 화면은 그대로이고 뜻만 맞춘다.
     m_defaultWhiteTexture = Texture::CreateSolidColor(
-        m_device.Get(), m_commandList.Get(), 255, 255, 255, 255, uploadBuffers);
+        m_device.Get(), m_commandList.Get(), 255, 255, 255, 255, uploadBuffers,
+        /*srgb=*/true);
 
     if (sceneKind == SceneKind::BoxTextured) {
         const std::filesystem::path modelPath =
@@ -462,7 +466,11 @@ void Engine::CreatePipeline() {
     // 힙과 바인딩 호출이 필요 없다.
     D3D12_STATIC_SAMPLER_DESC samplers[2] = {};
 
-    // s0: 일반 텍스처용. 선형 보간하고 바깥은 반복한다.
+    // s0: 일반 표면·환경 텍스처용. glTF의 sampler별 필터·래핑은 따로 파싱하지
+    // 않고 삼선형 반복 샘플러 하나로 통일한다. 예를 들어 BoxTextured는
+    // minFilter 9986(NEAREST_MIPMAP_LINEAR)을 지정하지만 여기서는 밉 안쪽도
+    // 선형으로 거른다. 래핑(REPEAT, 10497)은 일치한다. LoadTextureView의
+    // 경고와 달리 이 차이는 로그에 남지 않는다.
     D3D12_STATIC_SAMPLER_DESC &linearWrap = samplers[0];
     linearWrap.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     linearWrap.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;

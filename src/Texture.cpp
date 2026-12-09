@@ -7,6 +7,7 @@
 #include <DirectXTex.h>
 
 #include <cstring>
+#include <cwctype>
 #include <iostream>
 #include <string>
 #include <utility>
@@ -17,23 +18,35 @@ using Microsoft::WRL::ComPtr;
 
 namespace {
 
+// 외부 에셋의 .DDS 대문자 확장자도 DDS 로더로 분기되게 소문자로 비교한다.
+bool HasDdsExtension(const std::filesystem::path &path) {
+    std::wstring extension = path.extension().wstring();
+    for (wchar_t &ch : extension)
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    return extension == L".dds";
+}
+
+// DDS와 PNG·JPG가 모두 아래 if (srgb)를 지나므로 호출자가 sRGB로 지정하면
+// BC1·BC7 같은 DDS도 _SRGB로 표시된다. MakeSRGB는 짝이 되는 _SRGB가 없는
+// 포맷(R16G16B16A16_FLOAT 등)은 그대로 돌려주고, srgb가 false라고 이미
+// _SRGB인 파일을 선형으로 바꾸지도 않는다.
 DirectX::ScratchImage LoadImageFile(const std::filesystem::path &path,
-                                    bool srgb,
-                                    DirectX::TexMetadata &metadata) {
+                                    bool srgb, DirectX::TexMetadata &metadata) {
     DirectX::ScratchImage image;
-    if (path.extension() == L".dds") {
+    if (HasDdsExtension(path)) {
         Check(DirectX::LoadFromDDSFile(path.c_str(), DirectX::DDS_FLAGS_NONE,
                                        &metadata, image),
               ("Load texture " + path.string()).c_str());
-        return image;
+    } else {
+        // 파일 메타데이터의 sRGB 청크에 의존하지 않도록 항상 UNORM RGBA로
+        // 읽고, 호출자가 sRGB 색 공간으로 지정한 텍스처만 아래에서 명시적으로
+        // _SRGB로 표시한다(WIC_FLAGS_FORCE_SRGB는 저장 전용 플래그다).
+        const DirectX::WIC_FLAGS wicFlags =
+            DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB;
+        Check(
+            DirectX::LoadFromWICFile(path.c_str(), wicFlags, &metadata, image),
+            ("Load texture " + path.string()).c_str());
     }
-
-    // 파일 메타데이터의 sRGB 청크에 의존하지 않도록 항상 UNORM RGBA로 읽고,
-    // 호출자가 sRGB 색 공간으로 지정한 텍스처만 명시적으로 _SRGB로 표시한다.
-    const DirectX::WIC_FLAGS wicFlags =
-        DirectX::WIC_FLAGS_FORCE_RGB | DirectX::WIC_FLAGS_IGNORE_SRGB;
-    Check(DirectX::LoadFromWICFile(path.c_str(), wicFlags, &metadata, image),
-          ("Load texture " + path.string()).c_str());
 
     if (srgb) {
         image.OverrideFormat(DirectX::MakeSRGB(metadata.format));
@@ -140,7 +153,10 @@ Texture Texture::Load(ID3D12Device *device,
     DirectX::ScratchImage image = LoadImageFile(path, options.srgb, metadata);
 
     // 2D 텍스처에 밉이 없고 1×1보다 클 때만 CPU에서 전체 밉 체인을 생성한다.
-    // _SRGB 형식이면 DirectXTex가 선형 공간으로 풀어 필터링한 뒤 다시 저장한다.
+    // 입력 포맷이 IsSRGB()이면 DirectXTex가 TEX_FILTER_SRGB를 기본으로 켜서
+    // 선형 공간으로 풀어 필터링한 뒤 다시 _SRGB로 인코딩한다. sRGB 코드값을
+    // 그대로 평균하면 검정(0)과 흰색(255)의 평균이 128, 즉 선형 0.216이 되어
+    // 먼 밉일수록 어두워진다. 선형으로 평균하면 0.5(코드값 약 188)가 된다.
     if (options.generateMips && !metadata.IsCubemap() &&
         metadata.mipLevels == 1 &&
         (metadata.width > 1 || metadata.height > 1)) {
@@ -169,10 +185,11 @@ Texture Texture::Load(ID3D12Device *device,
 Texture Texture::CreateSolidColor(
     ID3D12Device *device, ID3D12GraphicsCommandList *commandList, uint8_t r,
     uint8_t g, uint8_t b, uint8_t a,
-    std::vector<ComPtr<ID3D12Resource>> &uploadBuffers) {
+    std::vector<ComPtr<ID3D12Resource>> &uploadBuffers, bool srgb) {
+    const DXGI_FORMAT format =
+        srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
     DirectX::ScratchImage image;
-    Check(image.Initialize2D(DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 1),
-          "Initialize2D");
+    Check(image.Initialize2D(format, 1, 1, 1, 1), "Initialize2D");
     uint8_t *pixel = image.GetImages()[0].pixels;
     pixel[0] = r;
     pixel[1] = g;
@@ -181,8 +198,8 @@ Texture Texture::CreateSolidColor(
 
     Texture texture;
     texture.m_isCubemap = false;
-    texture.m_resource = UploadScratchImage(
-        device, commandList, image, image.GetMetadata(), uploadBuffers);
+    texture.m_resource = UploadScratchImage(device, commandList, image,
+                                            image.GetMetadata(), uploadBuffers);
     return texture;
 }
 
