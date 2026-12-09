@@ -27,7 +27,12 @@ struct MeshData {
 // 메시가 아니라 FrameResource에 쓴다.
 class Mesh {
   public:
-    static Mesh Create(ID3D12Device *device, const MeshData &data);
+    // 메시를 기본 힙 버퍼로 올리는 복사 명령을 commandList에 기록한다. 실행
+    // 전이라 스테이징 업로드 버퍼는 uploadBuffers에 넘겨 살려 둔다.
+    static Mesh
+    Create(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
+           const MeshData &data,
+           std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> &uploadBuffers);
 
     // 정점, 인덱스 버퍼를 묶고 드로우를 기록한다.
     void Draw(ID3D12GraphicsCommandList *commandList) const;

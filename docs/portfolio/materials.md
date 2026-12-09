@@ -17,12 +17,14 @@
 2. **패스별 입출력과 배리어**
    - 백버퍼 PRESENT ↔ RENDER_TARGET, 텍스처 COPY_DEST → PIXEL_SHADER_RESOURCE. 깊이 버퍼는 DEPTH_WRITE 고정이라 배리어가 없다(그림자 맵에서 DSV ↔ SRV 전환이 생긴다).
    - 하늘(깊이 끔) → 메시(깊이 테스트) → ImGui(자기 PSO, 루트 시그니처) 순서.
+   - 메시 버퍼는 `COMMON` 으로 만들어 복사 때 `COPY_DEST` 로 암묵 승격되고, 배리어로 IA 읽기 상태가 된 뒤 제출이 끝나면 `COMMON` 으로 decay한다. 텍스처는 decay하지 않아 배리어로 정한 상태가 프레임을 넘어 남는다. (12/09, 아래 기록)
    - 그림 후보: 깊이 버퍼 전후(`images/2026-11-13-no-depth-buffer.png` → `images/2026-11-13-depth-buffer.png`), 스카이 패스(`images/2026-11-14-sky-pass.png`).
 3. **프레임 자원, 펜스의 수명 관리**
    - 같은 칸을 쓴 두 프레임 전의 펜스 값만 기다리고, 끝의 `Signal` 은 다음 대기의 짝이다. 임시 계측으로 324프레임 중 320프레임에서 2개가 진행 중이었다(11/13).
    - 자원별 개수 기준: CPU가 쓰고 GPU가 나중에 읽는 것만 프레임별(할당자, 상수 버퍼), 나머지는 하나(리스트, 큐, 펜스, 깊이 버퍼, SRV 칸). Notion `Ray Scene` 의 표.
    - 리소스, 뷰(디스크립터), 디스크립터 칸의 수명이 따로 움직인다. 디스크립터는 리소스를 붙잡지 않는다(DX11 SRV는 AddRef).
    - 리사이즈를 하지 않았으므로 고정 창이라는 한계를 적는다.
+   - 초기화 업로드를 0번 칸의 프레임처럼 펜스 값 1로 표시하고 업로드 버퍼를 지연 해제 큐에 넘겨 `WaitForGpu()` 를 없앴다. (12/09, 아래 기록)
 4. **설계 판단 3건 후보** (고를 때 깊게 구역에 속하는 것을 우선한다)
    - 상수 선형 할당: "i번 드로우 = 256B i번 칸" → "지금까지 쓴 바이트 수로 다음 위치". 크기가 다른 b1(336B)이 섞였기 때문이다. (11/14, `de3df4c`)
    - 텍스처 SRV를 프레임별로 나누지 않는다: 초기화 때 한 번 쓰고 읽기만 하므로. 같은 칸을 드로우마다 다시 쓰는 구조라면 상수처럼 진행 중인 프레임이 읽는 칸을 덮어쓴다. (11/14, `8bf329f`)
@@ -37,6 +39,7 @@
    - VS 2026 그래픽 진단은 이 PC에서 D3D12 재생이 `E_NOINTERFACE` 로 실패해 RenderDoc으로 셰이더를 디버깅했다. (11/15)
    - 드로우 세 개가 같은 상수 칸을 쓰면 마지막 값만 그려지고 디버그 레이어는 조용하다. 잘못된 값은 API 오류가 아니다. (11/13, `ea08135`)
    - `Present` 를 `ExecuteCommandLists` 앞으로 옮기면 디바이스가 제거된다. RT → PRESENT 배리어를 빼면 화면은 멀쩡하지만 디버그 레이어가 오류를 낸다. (11/12, Hello Triangle)
+   - `DEFAULT` 버퍼를 `COPY_DEST` 로 만들면 디버그 레이어가 "버퍼는 사실상 `COMMON` 으로 만들어진다"는 경고를 내는데, 복사와 그 뒤 배리어는 오류 없이 통과한다. 원인은 암묵 승격이었다. (12/09)
 7. **이전 직장의 C++·GPU 경험**: 사용자가 쓴다.
 8. **작업 방식과 다음 계획**
    - 구조와 핵심 판단은 사용자가, 세부 구현과 통합은 코딩 에이전트가 맡았다. 11/17부터는 핵심 로직을 `TODO(학습):` 로 비운 틀을 사용자가 채운다.
@@ -271,3 +274,24 @@ RTX 5070에서 PIX 2610.28로 해상도별 GPU 캡처 한 프레임을 재생했
   - 콘솔 로그 확인: `CesiumLogoFlat.png (256x256, mips=9, srgb=yes)`, `cobblestone_albedo.png (1024x1024, mips=11, srgb=yes)`.
   - `BoxTextured` Base Color 뷰 픽셀을 원본 `CesiumLogoFlat.png` 와 비교한 결과 회색 `(220,220,220)` · 하늘색 `(108,173,223)` · 초록 `(92,135,39)` 모두 0/255 오차로 일치했고, ImGui 타이틀 바는 sRGB 전환 전후 모두 `(41,74,122)` 로 0/255 오차였다.
   - 구 격자 원거리 바닥 ROI(`1000×200`)에서 밉맵 ON(`2026-12-08-sphere-grid-srgb.png`)과 `Force mip 0` (`2026-12-08-sphere-grid-srgb-force-mip0.png`) 비교 시 `71,160 / 200,000` 픽셀 차이(`maxRGBSumDiff = 129`, `avgChannelDiff = 1.231`)를 확인했다.
+
+### 12/09 정적 메시 DEFAULT 힙 업로드와 펜스 기반 지연 해제 큐
+
+- 화면: 바뀌지 않는다(4번 화면 유지). 초기화 끝의 `WaitForGpu()` 를 없애고, 정점·인덱스 버퍼를 `UPLOAD` 힙에서 `DEFAULT` 힙으로 옮겼다.
+- 고른 안(업로드 제출을 0번 칸의 프레임으로 다루기): `LoadResources()` 는 `m_frames[0]` 의 할당자로 업로드 명령을 기록한다. 제출 직후의 `Signal()` 값(시작 후 첫 값이라 1)을 그 칸의 `fenceValue` 와 모든 업로드 버퍼에 붙이고 `m_frameIndex` 를 1로 넘긴다. 첫 `Render()` 는 쓴 적 없는 1번 칸으로 기다리지 않고 시작하고, 0번 칸으로 돌아올 때 펜스 1을 기다린 뒤에야 할당자를 `Reset` 한다. 문제의 출발점: `WaitForGpu()` 만 지우면 첫 `Render()` 가 GPU가 아직 실행 중일 수 있는 업로드 명령의 할당자를 `Reset` 한다. 할당자는 기록된 명령 메모리를 갖고 있으므로 GPU가 읽는 도중에 지워진다. 덧붙여 백버퍼 번호(DXGI가 `Present` 로 돌림)와 `m_frameIndex`(엔진이 `% kFrameCount` 로 돌림)는 서로 독립이다. 이제 첫 프레임에서 둘은 1과 0으로 어긋나지만, RTV는 백버퍼 번호로, 할당자·상수 버퍼는 프레임 번호로 따로 고르므로 문제가 없다.
+- 고른 안(지연 해제 큐): `Engine` 에 `std::deque<PendingRelease{fenceValue, ComPtr<ID3D12Resource>}>` 를 두고 넣는 입구는 `DeferRelease()` 하나로 했다. `Render()` 시작의 펜스 대기 직후 `ReleaseCompletedResources()` 가 `GetCompletedValue()` 를 기다림 없이 읽는다. 그 값 이하인 항목을 큐 앞에서부터 꺼내고, 처음 만나는 미완료 항목에서 멈춘다(펜스 값이 넣은 순서대로 커지므로). 꺼내는 순간 `ComPtr` 이 참조를 놓는다. 디스크립터는 참조 카운트가 없으므로 리소스를 놓는 시점을 펜스로 정한다. 사용자 질문은 "한 번만 도는 초기화 정리를 매 프레임 도는 `Render()` 에 넣는 게 맞나"였다. 이 함수는 업로드 전용이 아니라 리사이즈·자원 교체에도 쓸 일반 수명 서비스이고, 큐가 비면 비교 한 번으로 끝난다고 정리했다. ImGui에 `Pending releases` 개수를 표시한다.
+- 고른 안(메시 `DEFAULT` 힙): `Mesh.cpp` 의 `CreateDefaultBuffer()` 는 `DEFAULT` 버퍼, 스테이징 `UPLOAD` 버퍼, `CopyBufferRegion` 을 묶는다. 정점·인덱스 버퍼 전환 배리어 두 개는 `ResourceBarrier` 한 번으로 기록한다. `Mesh::Create` 가 `Texture::Load` 처럼 `commandList` · `uploadBuffers` 를 받게 바꾸고, 하늘 메시 생성을 커맨드 리스트 `Reset` 뒤로 옮겼다. 업로드 버퍼는 구 격자 10개(텍스처 4 + 메시 3 × 2), box 8개(텍스처 4 + 메시 2 × 2)다. 반지름 1 구(96×64)는 정점 버퍼 201,760B, 인덱스 버퍼 147,456B다.
+- 처음 틀렸다가 바로잡은 판단(학습 기록):
+  - 필요한 상태로 `VERTEX_AND_CONSTANT_BUFFER` · `INDEX_BUFFER` · `COPY_SOURCE` · `COPY_DEST` 를 골랐다. 스테이징 버퍼는 `UPLOAD` 힙이라 `GENERIC_READ` 에 고정이다. 이 값은 읽기 상태 비트를 OR로 합친 것이라 `COPY_SOURCE` 가 이미 들어 있어서, `COPY_SOURCE` 로 전환할 일이 없다.
+  - **`DEFAULT` 버퍼 시작 상태 경고**: 버퍼를 `COPY_DEST` 로 만들었더니 기본 디버그 레이어가 버퍼마다 `Ignoring InitialState D3D12_RESOURCE_STATE_COPY_DEST. Buffers are effectively created in state D3D12_RESOURCE_STATE_COMMON.` 경고를 냈다. 건수는 구 격자 6건, box 4건으로 `DEFAULT` 버퍼 수와 같았다. 같은 `COPY_DEST` 로 만든 텍스처에서는 경고가 없었다. 의문은 두 가지였다. `COMMON` 인 버퍼에 배리어 없이 복사가 됐고, 그 뒤의 `before = COPY_DEST` 배리어도 상태 불일치 오류 없이 통과했다. 답은 복사 명령이 처음 접근하는 순간 일어나는 `COMMON → COPY_DEST` 암묵 승격(implicit promotion)이었다. 사용자는 처음에 "생성 때 device가 알아서 `COPY_DEST` 로 만든다"고 이해했고, 상태가 바뀌는 시점은 생성이 아니라 GPU 접근 순간으로 바로잡았다. 시작 상태를 `COMMON` 으로 바꿔 경고를 0건으로 만들었다.
+  - **버퍼와 텍스처의 차이(`Dimension`)**: MS 문서 [Using Resource Barriers to Synchronize Resource States](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-resource-barriers-to-synchronize-resource-states-in-direct3d-12) 의 표로 확인했다. 버퍼와 동시 접근 텍스처는 `COMMON` 에서 `DEPTH_WRITE` · `DEPTH_READ` 를 뺀 거의 모든 상태로 승격된다. 일반 텍스처는 `NON_PIXEL_SHADER_RESOURCE` · `PIXEL_SHADER_RESOURCE` · `COPY_DEST` · `COPY_SOURCE` 로만 승격된다. 승격은 `COMMON` 에서만 일어난다.
+  - **decay**: `ExecuteCommandLists` 가 GPU에서 끝날 때 `COMMON` 으로 돌아가는 대상은 네 가지다. 복사 큐에서 접근한 리소스, 모든 큐의 버퍼(배리어로 바꾼 것 포함), `ALLOW_SIMULTANEOUS_ACCESS` 텍스처, 읽기 전용 상태로 암묵 승격된 리소스다. 이 프로젝트의 텍스처·그림자 맵·백버퍼는 어디에도 해당하지 않아 배리어로 정한 상태가 다음 프레임까지 남는다. 12/07 실험에서 그림자 맵을 되돌리는 배리어만 뺐을 때 두 번째 프레임부터 before 불일치가 났던 것과 맞는다. 메시 버퍼는 반대로 업로드 제출이 끝나면 `COMMON` 으로 돌아가고, 매 드로우에서 `VERTEX_AND_CONSTANT_BUFFER` · `INDEX_BUFFER` 로 다시 승격된다. 승격에는 GPU 동기화 대기가 없다.
+  - 복사 뒤 배리어(`COPY_DEST → VERTEX_AND_CONSTANT_BUFFER` / `INDEX_BUFFER`)는 지금처럼 업로드 제출과 그리기 제출이 나뉜 구조에서는 decay 덕에 없어도 될 것으로 본다(문서 근거, 배리어를 빼는 실험은 하지 않았다). 그래도 쓰기 상태 `COPY_DEST` 에서는 승격이 안 되므로, 한 커맨드 리스트에서 업로드 직후 그리는 경우를 위해 남겼다.
+- 외부 에이전트 리뷰(Codex·Gemini, 읽기 전용, 12/09):
+  - 리뷰 결과: 둘 다 정상 경로의 펜스 값 흐름, 할당자 재사용, 지연 해제 조건, 버퍼 승격·decay와 배리어에 문제가 없다고 봤다.
+  - 반영: 주석 표현 3곳을 고쳤다. "기본 힙 버퍼"로 범위를 좁혔고, decay 시점을 "GPU가 그 제출을 끝내면"으로 바꿨고, "커맨드 리스트와 디스크립터는 리소스 참조를 잡지 않는다"로 고쳤다. `DeferRelease()` 에는 펜스 값 비감소 `assert` 를 넣었다.
+  - 반영하지 않은 지적(알려진 한계): `ExecuteCommandLists` 와 `DeferRelease` 루프 사이에서 예외(`Signal()` 의 `Check`, `deque` 할당 실패)가 나면, 지역 `uploadBuffers` 가 `~Engine()` 의 대기보다 먼저 풀린다(코드로 확인). 장치 오류나 원소 10개 할당 실패 같은 상황이라 실제 위험이 낮아 그대로 뒀다. 고친다면 펜스 값을 미리 정해 큐에 먼저 넣고 제출하는 안이 `try/catch` 안보다 단순하다. 빈 메시와 4GiB 초과 `UINT` 잘림은 이전 `UPLOAD` 경로에도 있던 문제다.
+  - 직접 확인한 사실: ImGui 초기화에 같은 큐(`info.CommandQueue = m_commandQueue`)를 넘긴다. ImGui 1.92.9b 백엔드의 `ImGui_ImplDX12_UpdateTexture` 는 첫 폰트 텍스처 업로드 뒤 `Signal` 과 `WaitForSingleObject` 로 CPU를 막는다. 큐는 순서대로 실행되므로 첫 프레임은 결과적으로 장면 업로드 완료까지 기다린다. "업로드를 기다리지 않는다"는 말은 엔진의 프레임 칸 대기에 한정된다.
+- 검증 결과(RTX 5070, Debug x64):
+  - 기본 디버그 레이어와 임시 GBV(`kEnableGpuBasedValidation = true`) 모두 기본 구 격자 · `--scene box` 에서 창 닫기 종료 코드 0, `[D3D12 WARNING]` · `[D3D12 ERROR]` 각 0건이었다. 두 장면 캡처를 4번 화면과 눈으로 비교했고, 픽셀 비교는 하지 않았다.
+  - 종료 시점의 지연 해제 큐는 두 장면 모두 0개였다(임시 출력과 ImGui `Pending releases 0`). 해제 루프를 비워 둔 상태에서는 4개가 남았다(메시 이전, 텍스처 업로드 버퍼만 있던 때).

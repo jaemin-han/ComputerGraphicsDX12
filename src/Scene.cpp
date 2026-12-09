@@ -40,7 +40,8 @@ Scene CreateDemoScene(
     Scene scene;
 
     const std::size_t sphereMeshIndex = scene.meshes.size();
-    scene.meshes.push_back(Mesh::Create(device, MakeSphere(1.0f, 96, 64)));
+    scene.meshes.push_back(Mesh::Create(
+        device, commandList, MakeSphere(1.0f, 96, 64), uploadBuffers));
 
     MeshData groundMesh = MakeSquare();
     for (Vertex &vertex : groundMesh.vertices) {
@@ -48,7 +49,8 @@ Scene CreateDemoScene(
         vertex.texcoord.y *= kGroundUvRepeat;
     }
     const std::size_t groundMeshIndex = scene.meshes.size();
-    scene.meshes.push_back(Mesh::Create(device, groundMesh));
+    scene.meshes.push_back(
+        Mesh::Create(device, commandList, groundMesh, uploadBuffers));
 
     const std::size_t groundTextureIndex = scene.textures.size();
     scene.textures.push_back(Texture::Load(

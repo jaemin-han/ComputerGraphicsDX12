@@ -20,7 +20,7 @@ class Texture {
     // 텍스처 파일(DDS, PNG, JPG)을 읽어 기본 힙에 텍스처를 만들고, 업로드
     // 버퍼에서 복사하는 명령과 배리어를 commandList에 기록한다. 실제 복사는
     // 커맨드 리스트를 실행할 때 일어나므로, 업로드 버퍼는 uploadBuffers에 넣어
-    // 호출한 쪽이 GPU 완료를 기다릴 때까지 살려 둔다.
+    // 호출한 쪽이 GPU가 복사를 끝낼 때까지 살려 둔다.
     static Texture
     Load(ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
          const std::filesystem::path &path,

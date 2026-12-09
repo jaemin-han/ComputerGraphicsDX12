@@ -7,6 +7,7 @@
 #include <d3d12sdklayers.h>
 
 #include <algorithm>
+#include <cassert>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -111,7 +112,7 @@ void Engine::Initialize(SceneKind sceneKind) {
     CreateDepthBuffer();
     CreateShadowMap();
     CreatePipeline();
-    // 텍스처 업로드가 GPU 완료를 기다려야 해서 펜스를 먼저 만든다.
+    // 업로드 제출에 펜스 값을 붙여야 해서 펜스를 먼저 만든다.
     CreateFence();
 
     LoadResources(sceneKind);
@@ -121,10 +122,9 @@ void Engine::Initialize(SceneKind sceneKind) {
     m_lastFrameTime = std::chrono::steady_clock::now();
 }
 
-// 하늘 구, 공유 텍스처, 선택 장면을 커맨드 리스트 한 번에 올리고 완료를 기다린다.
+// 하늘 구, 공유 텍스처, 선택 장면을 커맨드 리스트 한 번에 올린다. 완료를
+// 기다리지 않고, 업로드 버퍼는 지연 해제 큐에 넘긴다.
 void Engine::LoadResources(SceneKind sceneKind) {
-    m_skyMesh = Mesh::Create(m_device.Get(), MakeSphere(1.0f, 96, 64));
-
     FrameResource &frame = m_frames[m_frameIndex];
     Check(frame.commandAllocator->Reset(), "ID3D12CommandAllocator::Reset");
     Check(m_commandList->Reset(frame.commandAllocator.Get(), nullptr),
@@ -132,6 +132,10 @@ void Engine::LoadResources(SceneKind sceneKind) {
 
     // GPU가 복사를 끝낼 때까지 업로드 버퍼를 살려 두는 목록이다.
     std::vector<ComPtr<ID3D12Resource>> uploadBuffers;
+
+    m_skyMesh = Mesh::Create(m_device.Get(), m_commandList.Get(),
+                             MakeSphere(1.0f, 96, 64), uploadBuffers);
+
     const std::filesystem::path folder =
         ExecutableDirectory() / "assets" / "textures";
     m_environmentMap = Texture::Load(
@@ -169,9 +173,15 @@ void Engine::LoadResources(SceneKind sceneKind) {
     ID3D12CommandList *commandLists[] = {m_commandList.Get()};
     m_commandQueue->ExecuteCommandLists(1, commandLists);
 
-    // ExecuteCommandLists가 돌아온 시점에 GPU는 아직 복사 중일 수 있다. 끝날
-    // 때까지 기다린 뒤에야 업로드 버퍼를 놓아도 된다.
-    WaitForGpu();
+    // 업로드 제출을 이 칸의 한 프레임처럼 다룬다. GPU가 uploadFenceValue를
+    // 지나야 이 칸의 할당자를 다시 Reset할 수 있고 업로드 버퍼도 놓을 수 있다.
+    // 다음 칸으로 넘어가므로 첫 Render()는 쓴 적 없는 할당자로 기다리지 않고
+    // 시작한다. GPU 쪽 순서는 같은 큐와 복사 뒤 배리어가 지킨다.
+    const UINT64 uploadFenceValue = Signal();
+    frame.fenceValue = uploadFenceValue;
+    for (ComPtr<ID3D12Resource> &uploadBuffer : uploadBuffers)
+        DeferRelease(std::move(uploadBuffer), uploadFenceValue);
+    m_frameIndex = (m_frameIndex + 1) % kFrameCount;
 }
 
 int Engine::Run() {
@@ -741,6 +751,7 @@ void Engine::BuildGui() {
     ImGui::Begin("Scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
     const ImGuiIO &io = ImGui::GetIO();
     ImGui::Text("%.1f FPS (%.2f ms)", io.Framerate, 1000.0f / io.Framerate);
+    ImGui::Text("Pending releases %zu", m_pendingReleases.size());
 
     ImGui::Separator();
     XMFLOAT3 position;
@@ -857,6 +868,9 @@ void Engine::Render() {
     FrameResource &frame = m_frames[m_frameIndex];
     WaitForFenceValue(frame.fenceValue);
     frame.ResetConstants();
+    // 업로드 버퍼처럼 GPU가 다 쓴 리소스를 놓는다. 큐가 비어 있으면 아무 일도
+    // 하지 않는다.
+    ReleaseCompletedResources();
 
     // 한 프레임은 두 패스다. 1) 그림자 패스가 광원 시점의 깊이를 그림자 맵에
     // 쓰고, 2) 메인 패스가 카메라 시점에서 장면을 그리며 메시 PS가 그 그림자
@@ -1096,3 +1110,23 @@ void Engine::WaitForFenceValue(UINT64 value) {
 
 // 지금까지 제출한 모든 작업을 GPU가 끝낼 때까지 기다린다.
 void Engine::WaitForGpu() { WaitForFenceValue(Signal()); }
+
+void Engine::DeferRelease(ComPtr<ID3D12Resource> resource, UINT64 fenceValue) {
+    // ReleaseCompletedResources()는 첫 미완료 항목에서 멈추므로 펜스 값이
+    // 넣는 순서대로 줄지 않아야 한다. 더 작은 값이 뒤에 오면 앞 항목에 막혀
+    // 늦게 놓인다.
+    assert(m_pendingReleases.empty() ||
+           m_pendingReleases.back().fenceValue <= fenceValue);
+    m_pendingReleases.push_back({fenceValue, std::move(resource)});
+}
+
+// 펜스 값은 넣은 순서대로 커지므로 큐 앞에서부터 보고, 처음 만나는 미완료
+// 항목에서 멈춘다. 항목을 꺼내면 ComPtr이 참조를 놓는다.
+void Engine::ReleaseCompletedResources() {
+    // GPU가 지금까지 지나간 가장 큰 펜스 값이다. 기다리지 않고 바로 읽는다.
+    const UINT64 completedValue = m_fence->GetCompletedValue();
+
+    while (!m_pendingReleases.empty() &&
+           m_pendingReleases.front().fenceValue <= completedValue)
+        m_pendingReleases.pop_front();
+}

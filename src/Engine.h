@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <deque>
 #include <vector>
 
 #include "Camera.h"
@@ -116,6 +117,10 @@ class Engine {
     UINT64 Signal();
     void WaitForFenceValue(UINT64 value);
     void WaitForGpu();
+    // resource를 GPU가 fenceValue를 지난 뒤에 놓도록 지연 해제 큐에 넣는다.
+    void DeferRelease(ComPtr<ID3D12Resource> resource, UINT64 fenceValue);
+    // 펜스가 지나간 항목을 큐에서 꺼내 놓는다. 프레임마다 부른다.
+    void ReleaseCompletedResources();
 
     HWND m_window = nullptr;
 
@@ -211,4 +216,13 @@ class Engine {
     // FrameResource::fenceValue에 따로 보관한다.
     UINT64 m_fenceCounter = 0;
     HANDLE m_fenceEvent = nullptr;
+
+    // GPU가 아직 읽을 수 있어서 바로 놓지 못한 리소스와, 그 사용 뒤에 Signal한
+    // 펜스 값이다. 커맨드 리스트와 디스크립터는 리소스 참조를 잡지 않으므로
+    // 리소스를 놓는 시점을 펜스로 정한다. 지금은 업로드 버퍼만 들어온다.
+    struct PendingRelease {
+        UINT64 fenceValue = 0;
+        ComPtr<ID3D12Resource> resource;
+    };
+    std::deque<PendingRelease> m_pendingReleases;
 };

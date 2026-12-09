@@ -413,7 +413,8 @@ Scene LoadGltfScene(
             entry.baseColorTextureIndex = LoadBaseColorTexture(
                 device, commandList, gltfDirectory, primitive.material,
                 uploadBuffers, textureCache, scene);
-            scene.meshes.push_back(Mesh::Create(device, meshData));
+            scene.meshes.push_back(
+                Mesh::Create(device, commandList, meshData, uploadBuffers));
             meshPrimitives[meshIndex].push_back(entry);
         }
     }
