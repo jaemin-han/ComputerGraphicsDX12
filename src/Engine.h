@@ -6,6 +6,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -38,28 +39,36 @@ class Engine {
     static constexpr UINT kWidth = 1920;
     static constexpr UINT kHeight = 1080;
     static constexpr UINT kBackBufferCount = 2;
+    static constexpr UINT kHdrRtvSlot = kBackBufferCount * 2;
     // CPU가 GPU를 기다리지 않고 앞서 제출할 수 있는 프레임 수다. 스왑체인이
     // 정하는 kBackBufferCount와는 별개다.
     static constexpr UINT kFrameCount = 2;
+    enum class TimedPass : UINT { Shadow, Sky, Mesh, ToneMap, Gui, Count };
+    enum class Timestamp : UINT { Begin, End };
+    static constexpr UINT kTimedPassCount = static_cast<UINT>(TimedPass::Count);
+    static constexpr UINT kTimestampsPerPass = 2;
+    static constexpr UINT kTimestampsPerFrame =
+        kTimedPassCount * kTimestampsPerPass;
     // 256바이트 칸 1024개 중 하늘 b0과 패스 b1 두 벌에 3칸을 쓴다.
     // 나머지로 그림자와 메인에 모두 그리는 장면 항목 510개를 담을 수 있다.
     static constexpr UINT64 kConstantBufferSize = 256 * 1024;
     // 루트 시그니처의 파라미터 번호다. 0은 드로우별 b0(루트 CBV, VS와 PS),
     // 1은 PS의 공유 테이블 t0~t2, 2는 패스별 b1(루트 CBV, VS와 PS), 3은
-    // 드로우별 재질 테이블 t3(베이스 컬러)다.
+    // 드로우별 재질 테이블 t3(베이스 컬러), 4는 톤 매핑 입력 t4(HDR 장면)다.
     static constexpr UINT kRootMeshConstants = 0;
     static constexpr UINT kRootSharedTextures = 1;
     static constexpr UINT kRootPassConstants = 2;
     static constexpr UINT kRootMaterialTextures = 3;
+    static constexpr UINT kRootHdrTexture = 4;
 
     // 셰이더 가시 힙의 칸 배치다. 고정 공유 칸과 ImGui 폰트 칸을 앞에 두고,
-    // 그 뒤부터 기본 흰색 텍스처와 장면별 재질 텍스처를 선형 할당한다.
+    // 그 뒤부터 기본 흰색, 장면 재질, HDR 텍스처를 선형 할당한다.
     //   0: t0 irradiance   ┐
     //   1: t1 environment  │ 공유 테이블(루트 파라미터 1) = 0번부터 3칸
     //   2: t2 그림자 맵     ┘
     //   3: ImGui 폰트(엔진 테이블 밖, 백엔드가 직접 가리킴)
     //   4: 1×1 흰색 기본 텍스처(재질에 텍스처가 없을 때 t3에 묶음)
-    //   5~: 장면 재질 텍스처 선형 할당(드로우별 루트 파라미터 3이 1칸 가리킴)
+    //   5~: 장면 재질 텍스처(루트 파라미터 3), HDR 장면(루트 파라미터 4)
     static constexpr UINT kIrradianceMapSlot = 0;
     static constexpr UINT kEnvironmentMapSlot = 1;
     static constexpr UINT kShadowMapSlot = 2;
@@ -80,8 +89,12 @@ class Engine {
     void CreateDevice();
     void CreateFrameResources();
     void CreateCommandObjects();
+    void CreateGpuTimingQueries();
+    void RecordTimestamp(TimedPass pass, Timestamp timestamp);
+    void ReadGpuTimings(const FrameResource &frame);
     void CreateSwapChain();
     void CreateRenderTargets();
+    void CreateHdrTarget();
     void CreateDepthBuffer();
     void CreateShadowMap();
     void CreatePipeline();
@@ -92,7 +105,7 @@ class Engine {
     UINT AllocateSrvSlot();
     D3D12_CPU_DESCRIPTOR_HANDLE SrvCpuHandle(UINT slot) const;
     D3D12_GPU_DESCRIPTOR_HANDLE SrvGpuHandle(UINT slot) const;
-    D3D12_CPU_DESCRIPTOR_HANDLE SceneRtvHandle(UINT backBufferIndex) const;
+    D3D12_CPU_DESCRIPTOR_HANDLE RtvHandle(UINT slot) const;
     D3D12_CPU_DESCRIPTOR_HANDLE GuiRtvHandle(UINT backBufferIndex) const;
     // 그림자 맵에 DSV(그림자 패스가 깊이를 씀)와 SRV(메시 PS가 읽음)를 만든다.
     // 두 힙이 모두 만들어진 뒤 CreateTextureViews()가 부른다.
@@ -130,12 +143,19 @@ class Engine {
     ComPtr<ID3D12GraphicsCommandList> m_commandList;
     FrameResource m_frames[kFrameCount];
     UINT m_frameIndex = 0;
+    ComPtr<ID3D12QueryHeap> m_timestampHeap;
+    UINT64 m_timestampFrequency = 0;
+    std::array<double, kTimedPassCount> m_gpuPassMs;
 
     ComPtr<IDXGISwapChain3> m_swapChain;
     ComPtr<ID3D12DescriptorHeap> m_rtvHeap;
     ComPtr<ID3D12Resource> m_renderTargets[kBackBufferCount];
     UINT m_rtvDescriptorSize = 0;
     UINT m_backBufferIndex = 0;
+
+    // 같은 큐에서 프레임별로 쓰고 읽으므로 HDR 색 텍스처 한 장을 공유한다.
+    ComPtr<ID3D12Resource> m_hdrTarget;
+    UINT m_hdrSrvSlot = 0;
 
     // GPU만 읽고 쓰고 프레임들은 큐에서 차례로 실행되므로, 프레임이 2개 진행
     // 중이어도 하나면 된다.
@@ -158,6 +178,7 @@ class Engine {
     ComPtr<ID3D12PipelineState> m_shadowPipeline;
     ComPtr<ID3D12PipelineState> m_skyPipeline;
     ComPtr<ID3D12PipelineState> m_meshPipeline;
+    ComPtr<ID3D12PipelineState> m_toneMapPipeline;
 
     Scene m_scene;
     Mesh m_skyMesh;

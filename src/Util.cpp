@@ -19,10 +19,14 @@ void Check(HRESULT hr, const char *action) {
     throw std::runtime_error(message.str());
 }
 
-Microsoft::WRL::ComPtr<ID3D12Resource> CreateUploadBuffer(ID3D12Device *device,
-                                                          UINT64 size) {
+namespace {
+
+Microsoft::WRL::ComPtr<ID3D12Resource>
+CreateCpuAccessibleBuffer(ID3D12Device *device, UINT64 size,
+                          D3D12_HEAP_TYPE heapType,
+                          D3D12_RESOURCE_STATES initialState) {
     D3D12_HEAP_PROPERTIES heap = {};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.Type = heapType;
 
     D3D12_RESOURCE_DESC desc = {};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -35,10 +39,24 @@ Microsoft::WRL::ComPtr<ID3D12Resource> CreateUploadBuffer(ID3D12Device *device,
 
     Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                          D3D12_RESOURCE_STATE_GENERIC_READ,
-                                          nullptr, IID_PPV_ARGS(&buffer)),
+                                          initialState, nullptr,
+                                          IID_PPV_ARGS(&buffer)),
           "CreateCommittedResource");
     return buffer;
+}
+
+} // namespace
+
+Microsoft::WRL::ComPtr<ID3D12Resource> CreateUploadBuffer(ID3D12Device *device,
+                                                          UINT64 size) {
+    return CreateCpuAccessibleBuffer(device, size, D3D12_HEAP_TYPE_UPLOAD,
+                                     D3D12_RESOURCE_STATE_GENERIC_READ);
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> CreateReadbackBuffer(ID3D12Device *device,
+                                                           UINT64 size) {
+    return CreateCpuAccessibleBuffer(device, size, D3D12_HEAP_TYPE_READBACK,
+                                     D3D12_RESOURCE_STATE_COPY_DEST);
 }
 
 void CopyToBuffer(ID3D12Resource *buffer, const void *data, size_t size) {

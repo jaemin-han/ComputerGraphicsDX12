@@ -32,7 +32,8 @@ CreateGraphicsPipeline(ID3D12Device *device, ID3D12RootSignature *rootSignature,
     desc.VS = {vertexShader.data(), vertexShader.size()};
     // 빈 바이트코드(nullptr, 0)는 "이 단계 없음"이다.
     desc.PS = {pixelShader.data(), pixelShader.size()};
-    desc.InputLayout = {inputLayout, _countof(inputLayout)};
+    if (settings.vertexInput)
+        desc.InputLayout = {inputLayout, _countof(inputLayout)};
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     // 묶일 렌더 타깃의 수와 형식이 PSO와 맞아야 한다. 형식이 UNKNOWN이면
     // 렌더 타깃 없이(OMSetRenderTargets(0, ...)) 그리는 패스다.
@@ -48,7 +49,7 @@ CreateGraphicsPipeline(ID3D12Device *device, ID3D12RootSignature *rootSignature,
     desc.RasterizerState.DepthClipEnable = TRUE;
 
     // 깊이를 켜면 이미 그린 것보다 가까운 픽셀만 남기고 그 깊이를 기록한다.
-    // 깊이를 꺼도 같은 DSV가 묶여 있으므로 형식은 맞춰 둔다.
+    // 깊이를 꺼도 DSV를 묶는 패스는 그 형식을 넘긴다.
     desc.DepthStencilState.DepthEnable = settings.depthEnable ? TRUE : FALSE;
     desc.DepthStencilState.DepthWriteMask = settings.depthEnable
                                                 ? D3D12_DEPTH_WRITE_MASK_ALL

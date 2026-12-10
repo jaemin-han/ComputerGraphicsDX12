@@ -5,7 +5,8 @@
 
 #include "Util.h"
 
-void FrameResource::Create(ID3D12Device *device, UINT64 bufferSize) {
+void FrameResource::Create(ID3D12Device *device, UINT64 bufferSize,
+                           UINT timestampCount) {
     Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                          IID_PPV_ARGS(&commandAllocator)),
           "CreateCommandAllocator");
@@ -18,6 +19,20 @@ void FrameResource::Create(ID3D12Device *device, UINT64 bufferSize) {
     const D3D12_RANGE noRead = {0, 0};
     Check(constantBuffer->Map(0, &noRead, &mapped), "Map");
     mappedConstants = static_cast<BYTE *>(mapped);
+
+    timestampReadback =
+        CreateReadbackBuffer(device, timestampCount * sizeof(UINT64));
+}
+
+void FrameResource::ReadTimestamps(UINT64 *timestamps,
+                                   UINT timestampCount) const {
+    const size_t size = timestampCount * sizeof(UINT64);
+    const D3D12_RANGE readRange = {0, size};
+    void *mapped = nullptr;
+    Check(timestampReadback->Map(0, &readRange, &mapped), "Map timestamps");
+    std::memcpy(timestamps, mapped, size);
+    const D3D12_RANGE noWrite = {0, 0};
+    timestampReadback->Unmap(0, &noWrite);
 }
 
 void FrameResource::ResetConstants() { constantOffset = 0; }

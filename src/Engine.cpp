@@ -30,10 +30,12 @@ using namespace DirectX;
 namespace {
 
 constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-// 스왑체인 버퍼는 UNORM으로 유지하고, 장면용 RTV와 sky·mesh PSO만 _SRGB로
-// 두어 선형 출력이 하드웨어 감마 인코딩되게 한다.
+// 톤 매핑의 선형 출력은 _SRGB RTV가 인코딩하고 ImGui는 _UNORM RTV에 그린다.
 constexpr DXGI_FORMAT kSceneRenderTargetFormat =
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+constexpr DXGI_FORMAT kHdrTargetFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr D3D12_CLEAR_VALUE kHdrClearValue = {
+    kHdrTargetFormat, {0.0f, 0.2f, 0.4f, 1.0f}};
 // 스텐실은 아직 쓰지 않는다.
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 
@@ -107,6 +109,7 @@ void Engine::Initialize(SceneKind sceneKind) {
     CreateDevice();
     CreateFrameResources();
     CreateCommandObjects();
+    CreateGpuTimingQueries();
     CreateSwapChain();
     CreateRenderTargets();
     CreateDepthBuffer();
@@ -117,6 +120,7 @@ void Engine::Initialize(SceneKind sceneKind) {
 
     LoadResources(sceneKind);
     CreateTextureViews();
+    CreateHdrTarget();
     InitializeGui();
 
     m_lastFrameTime = std::chrono::steady_clock::now();
@@ -251,10 +255,8 @@ void Engine::CreateDevice() {
 }
 
 void Engine::CreateFrameResources() {
-    // GPU가 이전 프레임의 할당자와 상수 버퍼를 아직 쓰고 있을 수 있으므로
-    // 프레임마다 따로 둔다.
     for (FrameResource &frame : m_frames)
-        frame.Create(m_device.Get(), kConstantBufferSize);
+        frame.Create(m_device.Get(), kConstantBufferSize, kTimestampsPerFrame);
 }
 
 void Engine::CreateCommandObjects() {
@@ -273,6 +275,43 @@ void Engine::CreateCommandObjects() {
 
     // 커맨드 리스트는 열린 상태로 만들어지지만 Render()는 Reset()부터 한다.
     Check(m_commandList->Close(), "Close");
+}
+
+void Engine::CreateGpuTimingQueries() {
+    // 프레임 칸마다 쿼리 힙에서 연속된 구간 하나를 사용한다.
+    D3D12_QUERY_HEAP_DESC desc = {};
+    desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    desc.Count = kFrameCount * kTimestampsPerFrame;
+    Check(m_device->CreateQueryHeap(&desc, IID_PPV_ARGS(&m_timestampHeap)),
+          "Create timestamp query heap");
+    Check(m_commandQueue->GetTimestampFrequency(&m_timestampFrequency),
+          "GetTimestampFrequency");
+    m_gpuPassMs.fill(-1.0);
+}
+
+void Engine::RecordTimestamp(TimedPass pass, Timestamp timestamp) {
+    const UINT frameStart = m_frameIndex * kTimestampsPerFrame;
+    const UINT passStart = static_cast<UINT>(pass) * kTimestampsPerPass;
+    const UINT queryIndex =
+        frameStart + passStart + static_cast<UINT>(timestamp);
+    m_commandList->EndQuery(m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                           queryIndex);
+}
+
+void Engine::ReadGpuTimings(const FrameResource &frame) {
+    // 렌더링 결과를 리드백에 복사한 제출만 읽는다.
+    if (!frame.hasTimestampSubmission)
+        return;
+
+    UINT64 timestamps[kTimestampsPerFrame] = {};
+    frame.ReadTimestamps(timestamps, kTimestampsPerFrame);
+
+    // 틱 차이는 정수로 구한 뒤 double로 바꿔 정밀도를 보존한다.
+    for (size_t i = 0; i < kTimedPassCount; i++) {
+        m_gpuPassMs[i] =
+            static_cast<double>(timestamps[i * 2 + 1] - timestamps[i * 2]) /
+            m_timestampFrequency * 1000.0;
+    }
 }
 
 void Engine::CreateSwapChain() {
@@ -301,11 +340,10 @@ void Engine::CreateSwapChain() {
 }
 
 void Engine::CreateRenderTargets() {
-    // 백버퍼마다 장면용(_SRGB)과 ImGui용(_UNORM) RTV를 따로 둔다.
-    // 0..kBackBufferCount-1은 장면용, kBackBufferCount..2*kBackBufferCount-1은
-    // ImGui용이다.
+    // 백버퍼마다 톤 매핑용(_SRGB)과 ImGui용(_UNORM) RTV를 따로 둔다.
+    // 백버퍼 뷰 4개 뒤에 HDR 텍스처용 RTV 하나를 둔다.
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-    heapDesc.NumDescriptors = kBackBufferCount * 2;
+    heapDesc.NumDescriptors = kHdrRtvSlot + 1;
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     Check(m_device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&m_rtvHeap)),
           "CreateDescriptorHeap");
@@ -328,10 +366,36 @@ void Engine::CreateRenderTargets() {
         guiRtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
 
         m_device->CreateRenderTargetView(m_renderTargets[i].Get(),
-                                         &sceneRtvDesc, SceneRtvHandle(i));
+                                         &sceneRtvDesc, RtvHandle(i));
         m_device->CreateRenderTargetView(m_renderTargets[i].Get(), &guiRtvDesc,
                                          GuiRtvHandle(i));
     }
+}
+
+void Engine::CreateHdrTarget() {
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = kWidth;
+    desc.Height = kHeight;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = kHdrTargetFormat;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    Check(m_device->CreateCommittedResource(
+              &heap, D3D12_HEAP_FLAG_NONE, &desc,
+              D3D12_RESOURCE_STATE_RENDER_TARGET, &kHdrClearValue,
+              IID_PPV_ARGS(&m_hdrTarget)),
+          "Create HDR render target");
+
+    m_device->CreateRenderTargetView(m_hdrTarget.Get(), nullptr,
+                                     RtvHandle(kHdrRtvSlot));
+    m_hdrSrvSlot = AllocateSrvSlot();
+    m_device->CreateShaderResourceView(m_hdrTarget.Get(), nullptr,
+                                       SrvCpuHandle(m_hdrSrvSlot));
 }
 
 void Engine::CreateDepthBuffer() {
@@ -423,7 +487,7 @@ void Engine::CreateShadowMap() {
 
 void Engine::CreatePipeline() {
     // 루트 시그니처는 셰이더가 받는 인자 목록이다.
-    D3D12_ROOT_PARAMETER rootParameters[4] = {};
+    D3D12_ROOT_PARAMETER rootParameters[kRootHdrTexture + 1] = {};
 
     // 0: 드로우별 b0. 드로우마다 바뀌므로, 디스크립터를 거치지 않고 GPU
     // 주소를 바로 넘기는 루트 CBV로 둔다. VS가 행렬을, PS가 재질을 읽으므로
@@ -471,6 +535,13 @@ void Engine::CreatePipeline() {
     materialTextures.DescriptorTable.NumDescriptorRanges = 1;
     materialTextures.DescriptorTable.pDescriptorRanges = &materialRange;
     materialTextures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    // 4: 톤 매핑의 HDR 입력(t4). 톤 매핑 패스에서만 묶는다.
+    D3D12_DESCRIPTOR_RANGE hdrRange = materialRange;
+    hdrRange.BaseShaderRegister = 4; // t4
+    D3D12_ROOT_PARAMETER &hdrTexture = rootParameters[kRootHdrTexture];
+    hdrTexture = materialTextures;
+    hdrTexture.DescriptorTable.pDescriptorRanges = &hdrRange;
 
     // 바꿀 일이 없는 샘플러라 루트 시그니처에 정적 샘플러로 넣는다. 샘플러
     // 힙과 바인딩 호출이 필요 없다.
@@ -560,14 +631,24 @@ void Engine::CreatePipeline() {
     sky.depthEnable = false;
     m_skyPipeline =
         CreateGraphicsPipeline(m_device.Get(), m_rootSignature.Get(),
-                               kSceneRenderTargetFormat, kDepthFormat, sky);
+                               kHdrTargetFormat, kDepthFormat, sky);
 
     PipelineSettings mesh;
     mesh.vertexShader = "MeshVertexShader.cso";
     mesh.pixelShader = "MeshPixelShader.cso";
     m_meshPipeline =
         CreateGraphicsPipeline(m_device.Get(), m_rootSignature.Get(),
-                               kSceneRenderTargetFormat, kDepthFormat, mesh);
+                               kHdrTargetFormat, kDepthFormat, mesh);
+
+    PipelineSettings toneMap;
+    toneMap.vertexShader = "FullscreenVertexShader.cso";
+    toneMap.pixelShader = "ToneMapPixelShader.cso";
+    toneMap.cullMode = D3D12_CULL_MODE_NONE;
+    toneMap.depthEnable = false;
+    toneMap.vertexInput = false;
+    m_toneMapPipeline = CreateGraphicsPipeline(
+        m_device.Get(), m_rootSignature.Get(), kSceneRenderTargetFormat,
+        DXGI_FORMAT_UNKNOWN, toneMap);
 }
 
 void Engine::CreateFence() {
@@ -636,20 +717,15 @@ D3D12_GPU_DESCRIPTOR_HANDLE Engine::SrvGpuHandle(UINT slot) const {
     return handle;
 }
 
-D3D12_CPU_DESCRIPTOR_HANDLE
-Engine::SceneRtvHandle(UINT backBufferIndex) const {
+D3D12_CPU_DESCRIPTOR_HANDLE Engine::RtvHandle(UINT slot) const {
     D3D12_CPU_DESCRIPTOR_HANDLE handle =
         m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += SIZE_T(backBufferIndex) * m_rtvDescriptorSize;
+    handle.ptr += SIZE_T(slot) * m_rtvDescriptorSize;
     return handle;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE Engine::GuiRtvHandle(UINT backBufferIndex) const {
-    D3D12_CPU_DESCRIPTOR_HANDLE handle =
-        m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr +=
-        SIZE_T(kBackBufferCount + backBufferIndex) * m_rtvDescriptorSize;
-    return handle;
+    return RtvHandle(kBackBufferCount + backBufferIndex);
 }
 
 // 그림자 맵 자원(m_shadowMap)은 CreateShadowMap()이 R32_TYPELESS로 만들었다.
@@ -752,6 +828,16 @@ void Engine::BuildGui() {
     const ImGuiIO &io = ImGui::GetIO();
     ImGui::Text("%.1f FPS (%.2f ms)", io.Framerate, 1000.0f / io.Framerate);
     ImGui::Text("Pending releases %zu", m_pendingReleases.size());
+
+    constexpr std::array passNames = {"Shadow", "Sky", "Mesh", "Tone map",
+                                      "ImGui"};
+    static_assert(passNames.size() == kTimedPassCount);
+    for (UINT pass = 0; pass < kTimedPassCount; ++pass) {
+        if (m_gpuPassMs[pass] < 0.0)
+            ImGui::TextDisabled("%s: -- ms", passNames[pass]);
+        else
+            ImGui::Text("%s: %.3f ms", passNames[pass], m_gpuPassMs[pass]);
+    }
 
     ImGui::Separator();
     XMFLOAT3 position;
@@ -867,22 +953,20 @@ void Engine::Render() {
     // 지나간 뒤에야 할당자와 상수 버퍼를 다시 쓸 수 있다.
     FrameResource &frame = m_frames[m_frameIndex];
     WaitForFenceValue(frame.fenceValue);
+    ReadGpuTimings(frame);
     frame.ResetConstants();
     // 업로드 버퍼처럼 GPU가 다 쓴 리소스를 놓는다. 큐가 비어 있으면 아무 일도
     // 하지 않는다.
     ReleaseCompletedResources();
 
-    // 한 프레임은 두 패스다. 1) 그림자 패스가 광원 시점의 깊이를 그림자 맵에
-    // 쓰고, 2) 메인 패스가 카메라 시점에서 장면을 그리며 메시 PS가 그 그림자
-    // 맵을 읽는다. 커맨드 리스트는 그림자 PSO로 시작한다.
+    // 커맨드 리스트는 그림자 PSO로 시작한다.
     Check(frame.commandAllocator->Reset(), "ID3D12CommandAllocator::Reset");
     Check(m_commandList->Reset(frame.commandAllocator.Get(),
                                m_shadowPipeline.Get()),
           "ID3D12GraphicsCommandList::Reset");
 
-    // ---- 두 패스가 함께 쓰는 바인딩 ----
-    // 루트 시그니처, 힙, 테이블, b1은 PSO를 바꿔도 남으므로 프레임 처음에 한
-    // 번 묶는다(ImGui 백엔드는 자기 것을 묶으므로 맨 마지막에 그린다).
+    // 엔진 패스가 공유하는 루트 시그니처와 힙을 묶는다. ImGui 백엔드는
+    // 마지막 패스에서 자체 루트 시그니처를 묶는다.
     m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
 
     // 공유 텍스처 테이블(t0~t2)은 모든 드로우가 같으므로 프레임마다 한 번만
@@ -917,6 +1001,7 @@ void Engine::Render() {
                           lightProjection);
 
     // ---- 1. 그림자 패스: 광원 시점의 깊이를 그림자 맵에 남긴다 ----
+    RecordTimestamp(TimedPass::Shadow, Timestamp::Begin);
     // 13.4 [읽기 3]의 쓰기 단계다. 그림자 맵은 프레임 경계에서 늘 DEPTH_WRITE
     // 상태이므로 배리어 없이 바로 깊이를 쓴다. PSO는 Reset할 때
     // m_shadowPipeline으로 시작했다. 아래 메인 패스가 자기 타깃, 뷰포트, PSO를
@@ -950,6 +1035,7 @@ void Engine::Render() {
     m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
                                                      shadowPassAddress);
     DrawScene(frame, /*bindMaterials=*/false);
+    RecordTimestamp(TimedPass::Shadow, Timestamp::End);
 
     // 그림자 맵을 쓰기에서 읽기로 바꾼다. 위 그림자 패스가 깊이를 다 쓴 뒤,
     // 아래 메시 PS가 t2로 읽기 전이다. DX11은 같은 텍스처를 DSV에서 풀고
@@ -958,25 +1044,18 @@ void Engine::Render() {
     Transition(m_shadowMap.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
-    // ---- 2. 메인 패스: 카메라 시점에서 그리고 그림자 맵을 읽는다 ----
-    ID3D12Resource *backBuffer = m_renderTargets[m_backBufferIndex].Get();
-    Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
-               D3D12_RESOURCE_STATE_RENDER_TARGET);
-
-    const D3D12_CPU_DESCRIPTOR_HANDLE sceneRtv =
-        SceneRtvHandle(m_backBufferIndex);
-    const D3D12_CPU_DESCRIPTOR_HANDLE guiRtv = GuiRtvHandle(m_backBufferIndex);
-
+    // ---- 2. 메인 패스: 카메라 시점에서 HDR 장면을 그린다 ----
+    const D3D12_CPU_DESCRIPTOR_HANDLE hdrRtv = RtvHandle(kHdrRtvSlot);
     D3D12_CPU_DESCRIPTOR_HANDLE dsv =
         m_dsvHeap->GetCPUDescriptorHandleForHeapStart();
     dsv.ptr += SIZE_T(kMainDepthSlot) * m_dsvDescriptorSize;
 
     // 깊이는 가장 먼 값(1.0)으로 지워서, 처음 그리는 픽셀은 항상 통과하게 한다.
-    const float clearColor[] = {0.0f, 0.2f, 0.4f, 1.0f};
-    m_commandList->ClearRenderTargetView(sceneRtv, clearColor, 0, nullptr);
+    m_commandList->ClearRenderTargetView(hdrRtv, kHdrClearValue.Color, 0,
+                                         nullptr);
     m_commandList->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0,
                                          0, nullptr);
-    m_commandList->OMSetRenderTargets(1, &sceneRtv, FALSE, &dsv);
+    m_commandList->OMSetRenderTargets(1, &hdrRtv, FALSE, &dsv);
 
     const D3D12_VIEWPORT viewport = {
         0.0f, 0.0f, static_cast<float>(kWidth), static_cast<float>(kHeight),
@@ -1011,25 +1090,51 @@ void Engine::Render() {
     // 하늘: 맨 먼저 깊이 없이 그린다. 뷰에서 이동을 빼서 하늘 구가 늘 카메라
     // 중심에 있게 하면, 카메라가 움직여도 하늘은 무한히 먼 것처럼 따라온다.
     // 반지름 1 구를 10배로 키워 near(0.01)와 far(100) 사이에 둔다.
+    RecordTimestamp(TimedPass::Sky, Timestamp::Begin);
     m_commandList->SetPipelineState(m_skyPipeline.Get());
     DrawMesh(frame, m_skyMesh,
              MakeMeshConstants(XMMatrixScaling(10.0f, 10.0f, 10.0f)));
+    RecordTimestamp(TimedPass::Sky, Timestamp::End);
 
     // 구 격자와 바닥(또는 glTF 장면). 깊이 테스트가 있어서 그리는 순서와
     // 상관없이 카메라에 가까운 것이 남는다. 하늘은 깊이를 쓰지 않았으므로 깊이
     // 버퍼는 클리어 값 그대로이고, 이 메시들은 하늘 위에 덮인다. 메시 PS가
     // 그림자 맵(t2)과 재질 텍스처(t3)를 읽는 것은 여기서부터다.
+    RecordTimestamp(TimedPass::Mesh, Timestamp::Begin);
     m_commandList->SetPipelineState(m_meshPipeline.Get());
     DrawScene(frame, /*bindMaterials=*/true);
+    RecordTimestamp(TimedPass::Mesh, Timestamp::End);
 
+    // ---- 3. 톤 매핑 패스: HDR 텍스처를 읽어 백버퍼에 쓴다 ----
+    RecordTimestamp(TimedPass::ToneMap, Timestamp::Begin);
+    Transition(m_hdrTarget.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    ID3D12Resource *backBuffer = m_renderTargets[m_backBufferIndex].Get();
+    Transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+               D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const D3D12_CPU_DESCRIPTOR_HANDLE toneMapRtv = RtvHandle(m_backBufferIndex);
+    m_commandList->OMSetRenderTargets(1, &toneMapRtv, FALSE, nullptr);
+    m_commandList->SetPipelineState(m_toneMapPipeline.Get());
+    m_commandList->SetGraphicsRootDescriptorTable(kRootHdrTexture,
+                                                 SrvGpuHandle(m_hdrSrvSlot));
+    m_commandList->DrawInstanced(3, 1, 0, 0);
+    // 다음 프레임이 같은 HDR 텍스처에 다시 그릴 수 있게 전환한다.
+    Transition(m_hdrTarget.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_RENDER_TARGET);
+    RecordTimestamp(TimedPass::ToneMap, Timestamp::End);
+
+    // ---- 4. ImGui 패스 ----
     // ImGui는 sRGB 색을 출력하므로 같은 백버퍼의 _UNORM RTV로 뷰만 바꾼다.
     // 리소스 상태(RENDER_TARGET)는 그대로라 배리어와 클리어가 필요 없다.
+    const D3D12_CPU_DESCRIPTOR_HANDLE guiRtv = GuiRtvHandle(m_backBufferIndex);
+    RecordTimestamp(TimedPass::Gui, Timestamp::Begin);
     m_commandList->OMSetRenderTargets(1, &guiRtv, FALSE, &dsv);
 
     // UI는 장면 위에 마지막으로 그린다. 백엔드는 자기 PSO, 루트 시그니처,
     // 테이블을 묶으므로 이 뒤에 장면을 더 그리려면 엔진 것을 다시 묶어야 한다.
     // 힙은 위에서 묶은 m_srvHeap을 그대로 쓴다.
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), m_commandList.Get());
+    RecordTimestamp(TimedPass::Gui, Timestamp::End);
 
     // ---- 프레임 끝: 자원을 프레임 경계의 상태로 되돌린다 ----
     Transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
@@ -1048,6 +1153,10 @@ void Engine::Render() {
     Transition(m_shadowMap.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_DEPTH_WRITE);
 
+    const UINT firstQuery = m_frameIndex * kTimestampsPerFrame;
+    m_commandList->ResolveQueryData(
+        m_timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery,
+        kTimestampsPerFrame, frame.timestampReadback.Get(), 0);
     Check(m_commandList->Close(), "Close");
 
     ID3D12CommandList *commandLists[] = {m_commandList.Get()};
@@ -1057,6 +1166,7 @@ void Engine::Render() {
 
     // 이 프레임을 제출한 번호를 기억해 두고, 기다리지 않고 넘어간다.
     frame.fenceValue = Signal();
+    frame.hasTimestampSubmission = true;
     m_backBufferIndex = m_swapChain->GetCurrentBackBufferIndex();
     m_frameIndex = (m_frameIndex + 1) % kFrameCount;
 }

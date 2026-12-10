@@ -18,6 +18,9 @@ void Check(HRESULT hr, const char *action);
 Microsoft::WRL::ComPtr<ID3D12Resource> CreateUploadBuffer(ID3D12Device *device,
                                                           UINT64 size);
 
+Microsoft::WRL::ComPtr<ID3D12Resource> CreateReadbackBuffer(ID3D12Device *device,
+                                                           UINT64 size);
+
 // 업로드 버퍼를 잠깐 Map해 data를 복사한다.
 void CopyToBuffer(ID3D12Resource *buffer, const void *data, size_t size);
 

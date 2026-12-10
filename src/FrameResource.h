@@ -25,8 +25,14 @@ struct FrameResource {
     // 256바이트 배수로 올림한 곳에 쓴다.
     UINT64 constantOffset = 0;
 
-    // 커맨드 할당자와 bufferSize바이트짜리 상수 버퍼를 만든다.
-    void Create(ID3D12Device *device, UINT64 bufferSize);
+    Microsoft::WRL::ComPtr<ID3D12Resource> timestampReadback;
+    // 이 칸의 이전 제출에 쿼리 결과를 복사하는 명령이 있었는지 저장한다.
+    bool hasTimestampSubmission = false;
+
+    void Create(ID3D12Device *device, UINT64 bufferSize, UINT timestampCount);
+
+    // 이전 제출이 리드백 버퍼를 다 쓴 뒤(펜스 대기 뒤)에만 부른다.
+    void ReadTimestamps(UINT64 *timestamps, UINT timestampCount) const;
 
     // 상수 버퍼를 처음부터 다시 쓰게 한다. GPU가 이 프레임의 이전 제출을 다
     // 읽은 뒤(펜스 대기 뒤)에만 부른다.
