@@ -124,8 +124,11 @@ class Engine {
     void Transition(ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
                     D3D12_RESOURCE_STATES after);
     void Render();
-    // 호출한 패스의 b1을 사용해 장면 항목을 그린다. 하늘은 따로 그린다.
-    void DrawScene(FrameResource &frame, bool bindMaterials);
+    std::vector<UINT> CreateMaterialTables(const Scene &scene);
+    // 그림자 패스는 재질 테이블을 생략한다. placement는 장면 전체에 적용한다.
+    void DrawScene(FrameResource &frame, const Scene &scene,
+                   const std::vector<UINT> *tables = nullptr,
+                   const DirectX::XMMATRIX *placement = nullptr);
     void DrawMesh(FrameResource &frame, const Mesh &mesh,
                   const MeshConstants &constants);
 
@@ -183,6 +186,8 @@ class Engine {
     ComPtr<ID3D12PipelineState> m_toneMapPipeline;
 
     Scene m_scene;
+    Scene m_flashlight;
+    bool m_showFlashlight = true;
     Mesh m_skyMesh;
 
     // t1(하늘), t0(하늘의 확산 조명), 기본 1×1 흰색 텍스처다. t0은 직접광 PBR로
@@ -196,6 +201,7 @@ class Engine {
     UINT m_srvDescriptorSize = 0;
     UINT m_nextSrvSlot = kLinearSrvStart;
     std::vector<UINT> m_itemTableStarts;
+    std::vector<UINT> m_flashlightTableStarts;
     // ImGui 백엔드를 초기화했으면 소멸자에서 정리한다.
     bool m_guiInitialized = false;
     // ImGui가 kGuiFontSlot 칸에 SRV를 쓰고 아직 돌려주지 않았는지다.

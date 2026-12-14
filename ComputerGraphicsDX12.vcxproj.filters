@@ -103,6 +103,12 @@
     <CopyFileToFolders Include="assets\textures\cobblestone_albedo.png">
       <Filter>Assets</Filter>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\Flashlight\Flashlight.gltf">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\Flashlight\Flashlight.bin">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
     <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured.gltf">
       <Filter>Assets</Filter>
     </CopyFileToFolders>

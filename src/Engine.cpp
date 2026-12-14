@@ -92,6 +92,18 @@ void MakeSpotLightMatrices(FXMVECTOR position, FXMVECTOR direction,
         XMMatrixPerspectiveFovLH(XMConvertToRadians(70.0f), 1.0f, 0.1f, 20.0f);
 }
 
+XMMATRIX MakeFlashlightWorld(FXMMATRIX lightView) {
+    // LH 변환 후 렌즈 중심은 (0, 0, 1)이다. 먼저 원점에 놓고 길이를
+    // 6에서 0.6으로 줄인 뒤 전방 +X를 광원 뷰의 +Z에 맞춘다.
+    const XMMATRIX translation = XMMatrixTranslation(0.0f, 0.0f, -1.0f);
+    const XMMATRIX scale = XMMatrixScaling(0.1f, 0.1f, 0.1f);
+    const XMMATRIX rotationY = XMMatrixRotationY(XMConvertToRadians(-90.0f));
+
+    // 광원 뷰의 역행렬로 렌즈와 전방 축을 월드 공간에 배치한다.
+    const XMMATRIX inverseLightView = XMMatrixInverse(nullptr, lightView);
+    return translation * scale * rotationY * inverseLightView;
+}
+
 } // namespace
 
 Engine::~Engine() {
@@ -195,6 +207,11 @@ void Engine::LoadResources(SceneKind sceneKind) {
             m_lighting.target = {0.0f, 0.0f, 0.0f};
         }
     }
+
+    m_flashlight = LoadGltfScene(
+        m_device.Get(), m_commandList.Get(),
+        ExecutableDirectory() / "assets/models/Flashlight/Flashlight.gltf",
+        uploadBuffers);
 
     Check(m_commandList->Close(), "Close");
     ID3D12CommandList *commandLists[] = {m_commandList.Get()};
@@ -706,12 +723,18 @@ void Engine::CreateTextureViews() {
 
     // 재질마다 연속 5칸을 채운다. 빈 칸은 같은 흰색 리소스를 가리킨다.
     m_nextSrvSlot = kLinearSrvStart;
-    m_itemTableStarts.clear();
-    m_itemTableStarts.reserve(m_scene.items.size());
+    m_itemTableStarts = CreateMaterialTables(m_scene);
+    m_flashlightTableStarts = CreateMaterialTables(m_flashlight);
+}
+
+std::vector<UINT> Engine::CreateMaterialTables(const Scene &scene) {
+    std::vector<UINT> starts;
+    starts.reserve(scene.items.size());
     // 구 격자처럼 상수만 다른 항목은 테이블 하나를 공유한다.
     using TableKey = std::array<std::size_t, kMaterialTableSize>;
+    // 같은 인덱스도 장면마다 다른 텍스처를 가리킬 수 있다.
     std::map<TableKey, UINT> tables;
-    for (const SceneItem &item : m_scene.items) {
+    for (const SceneItem &item : scene.items) {
         const MaterialTextures &maps = item.textures;
         const TableKey key = {maps.baseColor, maps.metallicRoughness,
                               maps.emissive, maps.occlusion, maps.normal};
@@ -720,14 +743,15 @@ void Engine::CreateTextureViews() {
             for (std::size_t index : key) {
                 const Texture &texture = index == kNoTexture
                                              ? m_defaultWhiteTexture
-                                             : m_scene.textures[index];
+                                             : scene.textures[index];
                 const UINT slot = AllocateSrvSlot();
                 texture.CreateShaderResourceView(m_device.Get(),
                                                  SrvCpuHandle(slot));
             }
         }
-        m_itemTableStarts.push_back(table->second);
+        starts.push_back(table->second);
     }
+    return starts;
 }
 
 UINT Engine::AllocateSrvSlot() {
@@ -891,6 +915,7 @@ void Engine::BuildGui() {
                  "Shadow factor\0Base color\0Normal map\0World normal\0"
                  "Metallic\0Roughness\0AO\0Emissive\0");
     ImGui::Checkbox("Force mip 0", &lighting.forceMipZero);
+    ImGui::Checkbox("Show flashlight", &m_showFlashlight);
     ImGui::DragFloat3("Light position", &lighting.position.x, 0.02f);
     ImGui::DragFloat3("Light target", &lighting.target.x, 0.02f);
     ImGui::ColorEdit3("Light color", &lighting.color.x);
@@ -1068,7 +1093,7 @@ void Engine::Render() {
         frame.WriteConstants(&shadowPass, sizeof(shadowPass));
     m_commandList->SetGraphicsRootConstantBufferView(kRootPassConstants,
                                                      shadowPassAddress);
-    DrawScene(frame, /*bindMaterials=*/false);
+    DrawScene(frame, m_scene);
     RecordTimestamp(TimedPass::Shadow, Timestamp::End);
 
     // 그림자 맵을 쓰기에서 읽기로 바꾼다. 위 그림자 패스가 깊이를 다 쓴 뒤,
@@ -1136,7 +1161,12 @@ void Engine::Render() {
     // 그림자 맵(t2)과 재질 텍스처(t3~t7)를 읽는 것은 여기서부터다.
     RecordTimestamp(TimedPass::Mesh, Timestamp::Begin);
     m_commandList->SetPipelineState(m_meshPipeline.Get());
-    DrawScene(frame, /*bindMaterials=*/true);
+    DrawScene(frame, m_scene, &m_itemTableStarts);
+    // 손전등은 메인 패스에서만 그려 깊이 테스트를 유지한다.
+    if (m_showFlashlight) {
+        const XMMATRIX world = MakeFlashlightWorld(lightView);
+        DrawScene(frame, m_flashlight, &m_flashlightTableStarts, &world);
+    }
     RecordTimestamp(TimedPass::Mesh, Timestamp::End);
 
     // ---- 3. 톤 매핑 패스: HDR 텍스처를 읽어 백버퍼에 쓴다 ----
@@ -1205,15 +1235,20 @@ void Engine::Render() {
     m_frameIndex = (m_frameIndex + 1) % kFrameCount;
 }
 
-void Engine::DrawScene(FrameResource &frame, bool bindMaterials) {
-    for (std::size_t i = 0; i < m_scene.items.size(); ++i) {
-        const SceneItem &item = m_scene.items[i];
-        if (bindMaterials) {
+void Engine::DrawScene(FrameResource &frame, const Scene &scene,
+                       const std::vector<UINT> *tables,
+                       const XMMATRIX *placement) {
+    for (std::size_t i = 0; i < scene.items.size(); ++i) {
+        const SceneItem &item = scene.items[i];
+        if (tables) {
             m_commandList->SetGraphicsRootDescriptorTable(
-                kRootMaterialTextures, SrvGpuHandle(m_itemTableStarts[i]));
+                kRootMaterialTextures, SrvGpuHandle((*tables)[i]));
         }
-        const Mesh &mesh = m_scene.meshes[item.meshIndex];
-        const XMMATRIX world = XMLoadFloat4x4(&item.world);
+        const Mesh &mesh = scene.meshes[item.meshIndex];
+        XMMATRIX world = XMLoadFloat4x4(&item.world);
+        // glTF 부품별 변환을 유지한 채 모델 전체를 배치한다.
+        if (placement)
+            world = world * (*placement);
         DrawMesh(frame, mesh, MakeMeshConstants(world, item.material));
     }
 }

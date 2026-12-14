@@ -195,3 +195,10 @@ Ed Mackey, © 2018 Analytical Graphics, Inc.
 
 [원본 glTF 파일과 에셋](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/04847d1c9b4a41b9defb5a795cbdb7365965b817/Models/DamagedHelmet/glTF) ·
 [Khronos 출처 및 이용 조건](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/04847d1c9b4a41b9defb5a795cbdb7365965b817/Models/DamagedHelmet/README.md)
+
+## Flashlight
+
+[손전등 모델](models/Flashlight/Flashlight.gltf)은 이 프로젝트에서 Python으로
+단면을 X축 둘레로 회전시켜 만든 glTF 2.0 모델이다. 외부 텍스처 없이 재질
+4개의 발광 계수로 몸통과 렌즈를 구분한다. 로더의 LH 변환 후 렌즈 중심은
+(0, 0, 1), 전방은 +X, 위쪽은 +Y, 길이는 6이다.

@@ -121,6 +121,12 @@
     <CopyFileToFolders Include="assets\textures\cobblestone_albedo.png">
       <DestinationFolders>$(OutDir)assets\textures</DestinationFolders>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\Flashlight\Flashlight.gltf">
+      <DestinationFolders>$(OutDir)assets\models\Flashlight</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\Flashlight\Flashlight.bin">
+      <DestinationFolders>$(OutDir)assets\models\Flashlight</DestinationFolders>
+    </CopyFileToFolders>
     <CopyFileToFolders Include="assets\models\BoxTextured\BoxTextured.gltf">
       <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
     </CopyFileToFolders>
