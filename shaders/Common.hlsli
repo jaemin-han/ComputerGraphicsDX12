@@ -4,6 +4,7 @@ struct VertexShaderInput
     float3 position : POSITION;
     float3 normal : NORMAL;
     float2 texcoord : TEXCOORD;
+    float4 tangent : TANGENT;
 };
 
 // C++의 Material과 같은 배치다.
@@ -12,6 +13,9 @@ struct Material
     float3 albedo;
     float metallic;
     float roughness;
+    float normalScale;
+    int hasNormalTexture;
+    float padding; // C++과 맞춰 다음 b0 멤버는 160바이트 위치에 둔다.
 };
 
 // C++의 MeshConstants와 같은 배치다. 드로우마다 루트 파라미터 0이 이 버퍼의
@@ -21,6 +25,7 @@ cbuffer MeshConstants : register(b0)
     matrix model;
     matrix invTranspose;
     Material material;
+    float modelHandedness;
 };
 
 // C++의 SpotLight와 같은 배치다.
@@ -60,4 +65,6 @@ struct PixelShaderInput
     float3 posWorld : POSITION;
     float3 normalWorld : NORMAL;
     float2 texcoord : TEXCOORD;
+    float3 tangentWorld : TANGENT;
+    nointerpolation float tangentHandedness : TANGENT1;
 };

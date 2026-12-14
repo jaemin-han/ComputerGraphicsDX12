@@ -130,6 +130,42 @@
     <CopyFileToFolders Include="assets\models\BoxTextured\CesiumLogoFlat.png">
       <DestinationFolders>$(OutDir)assets\models\BoxTextured</DestinationFolders>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest.gltf">
+      <DestinationFolders>$(OutDir)assets\models\NormalTangentMirrorTest</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest.bin">
+      <DestinationFolders>$(OutDir)assets\models\NormalTangentMirrorTest</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_BaseColor.png">
+      <DestinationFolders>$(OutDir)assets\models\NormalTangentMirrorTest</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_Normal.png">
+      <DestinationFolders>$(OutDir)assets\models\NormalTangentMirrorTest</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_OcclusionRoughnessMetallic.png">
+      <DestinationFolders>$(OutDir)assets\models\NormalTangentMirrorTest</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\DamagedHelmet.gltf">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\DamagedHelmet.bin">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_albedo.jpg">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_normal.jpg">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_metalRoughness.jpg">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_AO.jpg">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_emissive.jpg">
+      <DestinationFolders>$(OutDir)assets\models\DamagedHelmet</DestinationFolders>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="shaders\MeshVertexShader.hlsl">

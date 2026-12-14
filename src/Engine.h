@@ -24,6 +24,8 @@ using Microsoft::WRL::ComPtr;
 enum class SceneKind {
     SphereGrid,
     BoxTextured,
+    NormalTangentMirrorTest,
+    DamagedHelmet,
 };
 
 // 프로그램이 도는 동안 main()에서 하나만 만든다. 디바이스부터 펜스까지 GPU
@@ -60,6 +62,7 @@ class Engine {
     static constexpr UINT kRootPassConstants = 2;
     static constexpr UINT kRootMaterialTextures = 3;
     static constexpr UINT kRootHdrTexture = 4;
+    static constexpr UINT kRootNormalTexture = 5;
 
     // 셰이더 가시 힙의 칸 배치다. 고정 공유 칸과 ImGui 폰트 칸을 앞에 두고,
     // 그 뒤부터 기본 흰색, 장면 재질, HDR 텍스처를 선형 할당한다.

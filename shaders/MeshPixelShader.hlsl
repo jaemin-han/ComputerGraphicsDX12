@@ -11,6 +11,7 @@
 // 패스 전에 배리어로 PS가 읽는 상태가 돼 있어야 한다.
 Texture2D shadowMap : register(t2);
 Texture2D baseColorTexture : register(t3);
+Texture2D normalTexture : register(t5);
 SamplerState linearWrapSampler : register(s0);
 // 루트 시그니처의 그림자 맵용 정적 비교 샘플러다.
 SamplerComparisonState shadowCompareSampler : register(s1);
@@ -31,6 +32,8 @@ static const int DebugViewBrdf = 7;           // kDiffuse * fDiff + fSpec
 static const int DebugViewSpotFactor = 8;     // SpotFactor() 결과
 static const int DebugViewShadowFactor = 9;   // ShadowFactor() 결과
 static const int DebugViewBaseColor = 10;     // sRGB 디코딩된 선형 base color
+static const int DebugViewNormalMap = 11;
+static const int DebugViewWorldNormal = 12;
 
 // 미세면 하나가 빛을 반사하는 비율 F다(Schlick 근사, 채널별 0~1). 정면 반사율
 // F0은 metallic 워크플로로 정한다. 비금속은 0.04, 금속은 albedo다. vDotH가 1이면
@@ -170,9 +173,49 @@ float ShadowFactor(float3 posWorld)
     return shadowFactorSum / 9.0f;
 }
 
+float3 ResolveWorldNormal(float3 normalSample, float3 geometricNormal,
+                          float3 tangentWorld, float handedness,
+                          float normalScale)
+{
+    // 선형 RGB [0, 1]을 탄젠트 공간 법선 [-1, 1]로 복원한다.
+    float3 normalTangent = normalSample * 2.0f - 1.0f;
+    normalTangent.xy *= normalScale;
+    normalTangent = normalize(normalTangent);
+
+    tangentWorld -= geometricNormal * dot(tangentWorld, geometricNormal);
+    tangentWorld = normalize(tangentWorld);
+
+    float3 bitangentWorld = cross(geometricNormal, tangentWorld) * handedness;
+    bitangentWorld = normalize(bitangentWorld);
+
+    return normalize(normalTangent.x * tangentWorld +
+                     normalTangent.y * bitangentWorld +
+                     normalTangent.z * geometricNormal);
+}
+
 float4 main(PixelShaderInput input) : SV_TARGET
 {
     float3 n = normalize(input.normalWorld);
+    float3 normalSample = 0.0f;
+    if (material.hasNormalTexture != 0)
+    {
+        normalSample =
+            forceMipZero == 0
+                ? normalTexture.Sample(linearWrapSampler, input.texcoord).rgb
+                : normalTexture
+                      .SampleLevel(linearWrapSampler, input.texcoord, 0).rgb;
+        // 탄젠트 부호가 0이면 기하 법선을 쓴다.
+        if (input.tangentHandedness != 0.0f)
+            n = ResolveWorldNormal(normalSample, n, input.tangentWorld,
+                                   input.tangentHandedness,
+                                   material.normalScale);
+    }
+
+    if (debugView == DebugViewNormalMap)
+        return float4(normalSample, 1.0f);
+    if (debugView == DebugViewWorldNormal)
+        return float4(n * 0.5f + 0.5f, 1.0f);
+
     float3 v = normalize(eyeWorld - input.posWorld);
 
     // forceMipZero가 0이면 픽셀 미분 기반 자동 밉맵을, 0이 아니면 LOD 0을 쓴다.

@@ -175,3 +175,23 @@ f0415d3cd0d4e2236b89fcf64fddff58d6940ff5a42f1bb7eb282b34f4e9664f
 cobblestone_albedo.png
 9483be9023d98f36610f80d5addb5640e461c9b9d7ed69bcef946b70a1daae34
 ```
+
+## Normal-Tangent Mirror Test
+
+[미러 테스트 모델](models/NormalTangentMirrorTest/NormalTangentMirrorTest.gltf)은
+`--scene mirror` 에서 불러온다. 모델, 버퍼, 텍스처 3개를 원본 그대로 포함했다.
+
+Ed Mackey, © 2018 Analytical Graphics, Inc.
+[원본 glTF 파일과 에셋](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/04847d1c9b4a41b9defb5a795cbdb7365965b817/Models/NormalTangentMirrorTest/glTF) ·
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+
+## Damaged Helmet
+
+[Damaged Helmet 모델](models/DamagedHelmet/DamagedHelmet.gltf)은
+`--scene helmet` 에서 불러온다. 모델, 버퍼, 텍스처 5개를 원본 그대로 포함했다.
+
+- ctxwing, © 2018. 모델 재구성·glTF 변환. [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- theblueturtle_, © 2016. 이전 버전 모델. [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)
+
+[원본 glTF 파일과 에셋](https://github.com/KhronosGroup/glTF-Sample-Assets/tree/04847d1c9b4a41b9defb5a795cbdb7365965b817/Models/DamagedHelmet/glTF) ·
+[Khronos 출처 및 이용 조건](https://github.com/KhronosGroup/glTF-Sample-Assets/blob/04847d1c9b4a41b9defb5a795cbdb7365965b817/Models/DamagedHelmet/README.md)

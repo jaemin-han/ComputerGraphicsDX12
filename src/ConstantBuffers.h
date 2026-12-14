@@ -15,7 +15,9 @@ struct Material {
     DirectX::XMFLOAT3 albedo;
     float metallic;
     float roughness;
-    float padding[3];
+    float normalScale = 1.0f;
+    int hasNormalTexture = 0;
+    float padding;
 };
 
 // b0(cbuffer MeshConstants)다. 드로우 하나에 속하는 값이다. 같은 메시를 여러
@@ -25,6 +27,9 @@ struct MeshConstants {
     DirectX::XMFLOAT4X4 model;
     DirectX::XMFLOAT4X4 invTranspose;
     Material material;
+    // 월드 행렬에 반사가 들어 있으면 탄젠트 기저의 부호도 바뀐다.
+    float modelHandedness;
+    float padding[3];
 };
 
 // 스포트라이트다. 점광원에 "비추는 방향"이 더해져, 방향 축에서 벗어날수록
@@ -61,7 +66,7 @@ struct PassConstants {
     // MeshPixelShader.hlsl의 DebugView 상수와 같다.
     int debugView;
     SpotLight spotLight;
-    // 0이 아니면 베이스 컬러 텍스처를 항상 LOD 0으로 읽는다.
+    // 0이 아니면 재질 텍스처를 항상 LOD 0으로 읽는다.
     int forceMipZero;
     float padding[3];
 };
@@ -69,9 +74,12 @@ struct PassConstants {
 static_assert(sizeof(Material) == 2 * 16, "Must match HLSL Material.");
 static_assert(offsetof(Material, metallic) == 12);
 static_assert(offsetof(Material, roughness) == 16);
-static_assert(sizeof(MeshConstants) == 10 * 16, "Must match HLSL b0.");
+static_assert(offsetof(Material, normalScale) == 20);
+static_assert(offsetof(Material, hasNormalTexture) == 24);
+static_assert(sizeof(MeshConstants) == 11 * 16, "Must match HLSL b0.");
 static_assert(offsetof(MeshConstants, invTranspose) == 4 * 16);
 static_assert(offsetof(MeshConstants, material) == 8 * 16);
+static_assert(offsetof(MeshConstants, modelHandedness) == 10 * 16);
 static_assert(sizeof(SpotLight) == 7 * 16, "Must match HLSL SpotLight.");
 static_assert(offsetof(SpotLight, viewProj) == 3 * 16);
 static_assert(sizeof(PassConstants) == 17 * 16, "Must match HLSL b1.");

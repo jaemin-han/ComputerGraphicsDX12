@@ -25,6 +25,9 @@ CreateGraphicsPipeline(ID3D12Device *device, ID3D12RootSignature *rootSignature,
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
         {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, offsetof(Vertex, texcoord),
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"TANGENT", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0,
+         offsetof(Vertex, tangent), D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+         0},
     };
 
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};

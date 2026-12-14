@@ -8,7 +8,7 @@
 
 namespace {
 
-// 시작 인자(--scene grid|box)로 초기 장면을 고른다. 기본값은 구 격자다.
+// 시작 인자(--scene grid|box|mirror|helmet)로 초기 장면을 고른다.
 bool ParseSceneKind(int argc, char *argv[], SceneKind &sceneKind) {
     sceneKind = SceneKind::SphereGrid;
     for (int i = 1; i < argc; ++i) {
@@ -23,8 +23,17 @@ bool ParseSceneKind(int argc, char *argv[], SceneKind &sceneKind) {
                 sceneKind = SceneKind::BoxTextured;
                 continue;
             }
+            if (value == "mirror") {
+                sceneKind = SceneKind::NormalTangentMirrorTest;
+                continue;
+            }
+            if (value == "helmet") {
+                sceneKind = SceneKind::DamagedHelmet;
+                continue;
+            }
         }
-        std::cerr << "Usage: ComputerGraphicsDX12 [--scene grid|box]"
+        std::cerr << "Usage: ComputerGraphicsDX12 "
+                     "[--scene grid|box|mirror|helmet]"
                   << std::endl;
         return false;
     }

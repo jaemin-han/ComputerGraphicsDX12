@@ -14,6 +14,7 @@
 #include <exception>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
@@ -57,7 +58,10 @@ MeshConstants MakeMeshConstants(FXMMATRIX model,
                                 const Material &material = {}) {
     MeshConstants constants = {};
     XMStoreFloat4x4(&constants.model, XMMatrixTranspose(model));
-    XMStoreFloat4x4(&constants.invTranspose, XMMatrixInverse(nullptr, model));
+    XMVECTOR determinant;
+    XMStoreFloat4x4(&constants.invTranspose,
+                    XMMatrixInverse(&determinant, model));
+    constants.modelHandedness = XMVectorGetX(determinant) < 0.0f ? -1.0f : 1.0f;
     constants.material = material;
     return constants;
 }
@@ -155,22 +159,41 @@ void Engine::LoadResources(SceneKind sceneKind) {
         m_device.Get(), m_commandList.Get(), 255, 255, 255, 255, uploadBuffers,
         /*srgb=*/true);
 
-    if (sceneKind == SceneKind::BoxTextured) {
+    if (sceneKind == SceneKind::SphereGrid) {
+        m_scene = CreateDemoScene(m_device.Get(), m_commandList.Get(),
+                                  uploadBuffers);
+    } else {
+        std::string modelName = "BoxTextured";
+        if (sceneKind == SceneKind::NormalTangentMirrorTest)
+            modelName = "NormalTangentMirrorTest";
+        else if (sceneKind == SceneKind::DamagedHelmet)
+            modelName = "DamagedHelmet";
+
         const std::filesystem::path modelPath =
-            ExecutableDirectory() / "assets" / "models" / "BoxTextured" /
-            "BoxTextured.gltf";
+            ExecutableDirectory() / "assets" / "models" / modelName /
+            (modelName + ".gltf");
         m_scene = LoadGltfScene(m_device.Get(), m_commandList.Get(), modelPath,
                                 uploadBuffers);
 
-        // BoxTextured는 원점 중심 한 변 1 정육면체다. 앞·옆·윗 세 면의
-        // 명암과 실루엣이 함께 보이도록 원점을 비스듬히 바라본다.
-        m_camera = Camera({-1.6f, 1.2f, -2.0f}, std::atan2(1.6f, 2.0f),
-                          std::atan2(1.2f, std::hypot(1.6f, 2.0f)));
-        m_lighting.position = {-2.0f, 2.5f, -2.5f};
-        m_lighting.target = {0.0f, 0.0f, 0.0f};
-    } else {
-        m_scene = CreateDemoScene(m_device.Get(), m_commandList.Get(),
-                                  uploadBuffers);
+        if (sceneKind == SceneKind::NormalTangentMirrorTest) {
+            // 실제 굴곡과 노멀 맵으로 표현할 평면이 나란히 보이도록 정면에서
+            // 바라본다. 카메라 높이는 메시 경계의 중심에 맞춘다.
+            m_camera = Camera({0.0f, -0.08f, -2.8f}, 0.0f, 0.0f);
+            m_lighting.position = {-0.8f, 1.3f, -4.0f};
+            m_lighting.target = {0.0f, -0.08f, 0.0f};
+        } else if (sceneKind == SceneKind::DamagedHelmet) {
+            // 바이저와 옆면이 함께 보이도록 메시 중심을 비스듬히 바라본다.
+            m_camera = Camera({-1.1f, 0.45f, -2.6f}, std::atan2(1.1f, 2.8f),
+                              std::atan2(0.45f, std::hypot(1.1f, 2.8f)));
+            m_lighting.position = {-1.8f, 2.1f, -3.0f};
+            m_lighting.target = {0.0f, 0.0f, 0.2f};
+        } else {
+            // 박스의 앞·옆·윗 세 면이 함께 보이도록 원점을 비스듬히 바라본다.
+            m_camera = Camera({-1.6f, 1.2f, -2.0f}, std::atan2(1.6f, 2.0f),
+                              std::atan2(1.2f, std::hypot(1.6f, 2.0f)));
+            m_lighting.position = {-2.0f, 2.5f, -2.5f};
+            m_lighting.target = {0.0f, 0.0f, 0.0f};
+        }
     }
 
     Check(m_commandList->Close(), "Close");
@@ -487,7 +510,7 @@ void Engine::CreateShadowMap() {
 
 void Engine::CreatePipeline() {
     // 루트 시그니처는 셰이더가 받는 인자 목록이다.
-    D3D12_ROOT_PARAMETER rootParameters[kRootHdrTexture + 1] = {};
+    D3D12_ROOT_PARAMETER rootParameters[kRootNormalTexture + 1] = {};
 
     // 0: 드로우별 b0. 드로우마다 바뀌므로, 디스크립터를 거치지 않고 GPU
     // 주소를 바로 넘기는 루트 CBV로 둔다. VS가 행렬을, PS가 재질을 읽으므로
@@ -542,6 +565,13 @@ void Engine::CreatePipeline() {
     D3D12_ROOT_PARAMETER &hdrTexture = rootParameters[kRootHdrTexture];
     hdrTexture = materialTextures;
     hdrTexture.DescriptorTable.pDescriptorRanges = &hdrRange;
+
+    // 5: 드로우별 선형 노멀 맵(t5).
+    D3D12_DESCRIPTOR_RANGE normalRange = materialRange;
+    normalRange.BaseShaderRegister = 5; // t5
+    D3D12_ROOT_PARAMETER &normalTexture = rootParameters[kRootNormalTexture];
+    normalTexture = materialTextures;
+    normalTexture.DescriptorTable.pDescriptorRanges = &normalRange;
 
     // 바꿀 일이 없는 샘플러라 루트 시그니처에 정적 샘플러로 넣는다. 샘플러
     // 힙과 바인딩 호출이 필요 없다.
@@ -855,7 +885,7 @@ void Engine::BuildGui() {
     ImGui::Combo("View", &lighting.debugView,
                  "Final\0F (Fresnel)\0D (GGX)\0G (Smith)\0kDiffuse\0"
                  "Diffuse BRDF\0Specular BRDF\0BRDF\0Spot factor\0"
-                 "Shadow factor\0Base color\0");
+                 "Shadow factor\0Base color\0Normal map\0World normal\0");
     ImGui::Checkbox("Force mip 0", &lighting.forceMipZero);
     ImGui::DragFloat3("Light position", &lighting.position.x, 0.02f);
     ImGui::DragFloat3("Light target", &lighting.target.x, 0.02f);
@@ -1174,15 +1204,19 @@ void Engine::Render() {
 void Engine::DrawScene(FrameResource &frame, bool bindMaterials) {
     for (const SceneItem &item : m_scene.items) {
         if (bindMaterials) {
-            // 재질에 텍스처가 없으면 1×1 흰색 기본 텍스처 칸을 묶어 셰이더
-            // 샘플링 경로를 통일한다.
-            const UINT materialSlot =
+            const UINT baseColorSlot =
                 item.baseColorTextureIndex == kNoTexture
                     ? m_defaultWhiteSrvSlot
                     : m_sceneTextureSrvSlots[item.baseColorTextureIndex];
-
             m_commandList->SetGraphicsRootDescriptorTable(
-                kRootMaterialTextures, SrvGpuHandle(materialSlot));
+                kRootMaterialTextures, SrvGpuHandle(baseColorSlot));
+
+            const UINT normalSlot =
+                item.normalTextureIndex == kNoTexture
+                    ? m_defaultWhiteSrvSlot
+                    : m_sceneTextureSrvSlots[item.normalTextureIndex];
+            m_commandList->SetGraphicsRootDescriptorTable(
+                kRootNormalTexture, SrvGpuHandle(normalSlot));
         }
         const Mesh &mesh = m_scene.meshes[item.meshIndex];
         const XMMATRIX world = XMLoadFloat4x4(&item.world);

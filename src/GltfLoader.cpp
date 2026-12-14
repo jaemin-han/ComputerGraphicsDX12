@@ -5,10 +5,13 @@
 
 #include <DirectXMath.h>
 #include <cgltf.h>
+#include <mikktspace.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -33,9 +36,10 @@ struct PrimitiveEntry {
     std::size_t meshIndex = 0;
     Material material = {};
     std::size_t baseColorTextureIndex = kNoTexture;
+    std::size_t normalTextureIndex = kNoTexture;
 };
 
-// 이후 선형 텍스처(노멀·MR·AO)가 추가될 때 같은 이미지를 다른 색 공간으로
+// 같은 이미지를 색 텍스처와 선형 텍스처(노멀·MR·AO)에서 다르게
 // 참조하더라도 포맷이 섞이지 않도록 이미지 포인터와 sRGB 여부를 함께 묶는다.
 // 예를 들어 한 PNG를 baseColor와 emissive(둘 다 sRGB)로 쓰면 텍스처 한 장을
 // 공유하고, baseColor와 occlusion(선형)으로 쓰면 포맷이 다른 두 장을 만든다.
@@ -117,6 +121,8 @@ MeshData ReadPrimitiveMeshData(const cgltf_primitive &primitive) {
         FindAttribute(primitive, cgltf_attribute_type_normal);
     const cgltf_accessor *texcoordAccessor =
         FindAttribute(primitive, cgltf_attribute_type_texcoord, 0);
+    const cgltf_accessor *tangentAccessor =
+        FindAttribute(primitive, cgltf_attribute_type_tangent);
 
     const cgltf_size vertexCount = positionAccessor->count;
     MeshData meshData;
@@ -144,6 +150,12 @@ MeshData ReadPrimitiveMeshData(const cgltf_primitive &primitive) {
         } else {
             vertex.texcoord = {0.0f, 0.0f};
         }
+
+        if (tangentAccessor) {
+            float tangent[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            cgltf_accessor_read_float(tangentAccessor, i, tangent, 4);
+            vertex.tangent = {tangent[0], tangent[1], tangent[2], tangent[3]};
+        }
     }
 
     if (primitive.indices) {
@@ -164,6 +176,133 @@ MeshData ReadPrimitiveMeshData(const cgltf_primitive &primitive) {
                                  "of 3.");
 
     return meshData;
+}
+
+std::size_t CornerIndex(int face, int corner) {
+    return static_cast<std::size_t>(face) * 3 + static_cast<std::size_t>(corner);
+}
+
+struct TangentInput {
+    const MeshData &mesh;
+    std::vector<XMFLOAT4> cornerTangents;
+
+    const Vertex &GetVertex(int face, int corner) const {
+        return mesh.vertices[mesh.indices[CornerIndex(face, corner)]];
+    }
+};
+
+TangentInput &GetTangentInput(const SMikkTSpaceContext *context) {
+    return *static_cast<TangentInput *>(context->m_pUserData);
+}
+
+bool SameTangent(const XMFLOAT4 &a, const XMFLOAT4 &b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+// 원본 정점별로 탄젠트가 같은 분리 정점을 재사용한다.
+void ApplyCornerTangents(MeshData &meshData,
+                         const std::vector<XMFLOAT4> &cornerTangents) {
+    std::unordered_map<uint32_t, std::vector<uint32_t>> splitIndicesByOriginal;
+
+    for (std::size_t corner = 0; corner < cornerTangents.size(); ++corner) {
+        const XMFLOAT4 &cornerTangent = cornerTangents[corner];
+        uint32_t &cornerVertexIndex = meshData.indices[corner];
+        const uint32_t originalVertexIndex = cornerVertexIndex;
+        Vertex &originalVertex = meshData.vertices[originalVertexIndex];
+
+        if (originalVertex.tangent.w == 0.0f) {
+            originalVertex.tangent = cornerTangent;
+            continue;
+        }
+        if (SameTangent(originalVertex.tangent, cornerTangent))
+            continue;
+
+        auto &splitIndices = splitIndicesByOriginal[originalVertexIndex];
+        const auto matchingIndex = std::find_if(
+            splitIndices.begin(), splitIndices.end(),
+            [&meshData, &cornerTangent](uint32_t splitIndex) {
+                return SameTangent(meshData.vertices[splitIndex].tangent,
+                                   cornerTangent);
+            });
+        if (matchingIndex != splitIndices.end()) {
+            cornerVertexIndex = *matchingIndex;
+            continue;
+        }
+
+        Vertex splitVertex = originalVertex;
+        splitVertex.tangent = cornerTangent;
+        const auto newVertexIndex =
+            static_cast<uint32_t>(meshData.vertices.size());
+        meshData.vertices.push_back(splitVertex);
+        splitIndices.push_back(newVertexIndex);
+        cornerVertexIndex = newVertexIndex;
+    }
+}
+
+void GenerateMissingTangents(const cgltf_primitive &primitive,
+                             MeshData &meshData) {
+    if (!primitive.material || !primitive.material->normal_texture.texture ||
+        FindAttribute(primitive, cgltf_attribute_type_tangent) ||
+        !FindAttribute(primitive, cgltf_attribute_type_normal) ||
+        !FindAttribute(primitive, cgltf_attribute_type_texcoord, 0) ||
+        meshData.indices.empty()) {
+        return;
+    }
+
+    // MikkTSpace는 면 번호와 꼭짓점 번호를 int 하나에 담는다.
+    const std::size_t faceCount = meshData.indices.size() / 3;
+    if (faceCount > std::numeric_limits<int>::max() / 4) {
+        std::cerr << "Warning: too many faces for MikkTSpace." << std::endl;
+        return;
+    }
+
+    // 인덱스 배열의 각 칸에 대응하는 탄젠트를 받는다.
+    TangentInput input{meshData, std::vector<XMFLOAT4>(meshData.indices.size())};
+    SMikkTSpaceInterface callbacks = {};
+    callbacks.m_getNumFaces = [](const SMikkTSpaceContext *context) {
+        return static_cast<int>(GetTangentInput(context).mesh.indices.size() / 3);
+    };
+    callbacks.m_getNumVerticesOfFace = [](const SMikkTSpaceContext *, int) {
+        return 3;
+    };
+    callbacks.m_getPosition = [](const SMikkTSpaceContext *context, float *out,
+                                 int face, int corner) {
+        const auto &position =
+            GetTangentInput(context).GetVertex(face, corner).position;
+        out[0] = position.x;
+        out[1] = position.y;
+        out[2] = position.z;
+    };
+    callbacks.m_getNormal = [](const SMikkTSpaceContext *context, float *out,
+                               int face, int corner) {
+        const auto &normal =
+            GetTangentInput(context).GetVertex(face, corner).normal;
+        out[0] = normal.x;
+        out[1] = normal.y;
+        out[2] = normal.z;
+    };
+    callbacks.m_getTexCoord = [](const SMikkTSpaceContext *context, float *out,
+                                 int face, int corner) {
+        const auto &uv =
+            GetTangentInput(context).GetVertex(face, corner).texcoord;
+        out[0] = uv.x;
+        out[1] = uv.y;
+    };
+    callbacks.m_setTSpaceBasic = [](const SMikkTSpaceContext *context,
+                                    const float *tangent, float sign, int face,
+                                    int corner) {
+        GetTangentInput(context).cornerTangents[CornerIndex(face, corner)] = {
+            tangent[0], tangent[1], tangent[2], sign};
+    };
+
+    const SMikkTSpaceContext context{&callbacks, &input};
+    if (!genTangSpaceDefault(&context)) {
+        std::cerr << "Warning: MikkTSpace could not generate tangents."
+                  << std::endl;
+        return;
+    }
+
+    ApplyCornerTangents(meshData, input.cornerTangents);
 }
 
 Material ReadPrimitiveMaterial(const cgltf_material *gltfMaterial) {
@@ -254,8 +393,7 @@ std::size_t LoadTextureView(
 // 색 공간은 이미지 파일이 아니라 재질 슬롯이 정한다.
 // glTF 규격상 baseColor·emissive 텍스처는 sRGB 색이고 normal·
 // metallicRoughness·occlusion은 선형 데이터다. 그래서 슬롯별 함수가 srgb
-// 값만 정하고 실제 로딩은 공통 LoadTextureView에 맡긴다. 이후 노멀·MR·AO
-// 로더도 같은 모양으로 붙인다.
+// 값만 정하고 실제 로딩은 공통 LoadTextureView에 맡긴다.
 std::size_t LoadBaseColorTexture(
     ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
     const std::filesystem::path &gltfDirectory,
@@ -271,11 +409,17 @@ std::size_t LoadBaseColorTexture(
         /*srgb=*/true, uploadBuffers, cache, scene);
 }
 
-// glTF 정점(위치·법선)과 삼각형 인덱스를 LH + CW 규약으로 정규화한다.
+// glTF 정점과 삼각형 인덱스를 LH + CW 규약으로 정규화한다.
 void ConvertPrimitiveToLeftHanded(MeshData &meshData) {
     for (Vertex &vertex : meshData.vertices) {
         vertex.position.z = -vertex.position.z;
         vertex.normal.z = -vertex.normal.z;
+
+        if (vertex.tangent.w != 0.0f) {
+            // Z 반사 뒤에도 cross(N, T) * w가 반사된 B를 복원한다.
+            vertex.tangent.z = -vertex.tangent.z;
+            vertex.tangent.w = -vertex.tangent.w;
+        }
     }
 
     auto &indices = meshData.indices;
@@ -343,6 +487,7 @@ void AppendNodeItems(
             XMStoreFloat4x4(&item.world, worldLh);
             item.material = entry.material;
             item.baseColorTextureIndex = entry.baseColorTextureIndex;
+            item.normalTextureIndex = entry.normalTextureIndex;
             items.push_back(item);
         }
     }
@@ -400,6 +545,8 @@ Scene LoadGltfScene(
              ++primIndex) {
             const cgltf_primitive &primitive = gltfMesh.primitives[primIndex];
             MeshData meshData = ReadPrimitiveMeshData(primitive);
+            // 필요한 탄젠트는 RH에서 생성해 기존 탄젠트와 함께 변환한다.
+            GenerateMissingTangents(primitive, meshData);
             ConvertPrimitiveToLeftHanded(meshData);
 
             if (!hasFirstVertex && !meshData.vertices.empty()) {
@@ -413,6 +560,17 @@ Scene LoadGltfScene(
             entry.baseColorTextureIndex = LoadBaseColorTexture(
                 device, commandList, gltfDirectory, primitive.material,
                 uploadBuffers, textureCache, scene);
+            if (primitive.material &&
+                primitive.material->normal_texture.texture) {
+                const cgltf_texture_view &normalTexture =
+                    primitive.material->normal_texture;
+                entry.normalTextureIndex = LoadTextureView(
+                    device, commandList, gltfDirectory, normalTexture,
+                    /*srgb=*/false, uploadBuffers, textureCache, scene);
+                entry.material.normalScale = normalTexture.scale;
+                entry.material.hasNormalTexture =
+                    entry.normalTextureIndex != kNoTexture;
+            }
             scene.meshes.push_back(
                 Mesh::Create(device, commandList, meshData, uploadBuffers));
             meshPrimitives[meshIndex].push_back(entry);

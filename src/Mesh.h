@@ -7,12 +7,13 @@
 #include <cstdint>
 #include <vector>
 
-// 정점 셰이더 입력(VertexShaderInput)과 같은 배치다. 입력 레이아웃은
-// Engine::CreatePipeline()에 있다.
+// GPU 정점 버퍼에 저장하는 배치다. 셰이더가 읽는 속성은 Pipeline.cpp의
+// 입력 레이아웃에서 정한다.
 struct Vertex {
     DirectX::XMFLOAT3 position;
     DirectX::XMFLOAT3 normal;
     DirectX::XMFLOAT2 texcoord;
+    DirectX::XMFLOAT4 tangent = {}; // 탄젠트가 없으면 w는 0이다.
 };
 
 // CPU에서 준비한 메시 데이터다. Mesh::Create()가 GPU 버퍼로 올린다.

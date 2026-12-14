@@ -112,6 +112,42 @@
     <CopyFileToFolders Include="assets\models\BoxTextured\CesiumLogoFlat.png">
       <Filter>Assets</Filter>
     </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest.gltf">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest.bin">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_BaseColor.png">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_Normal.png">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\NormalTangentMirrorTest\NormalTangentMirrorTest_OcclusionRoughnessMetallic.png">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\DamagedHelmet.gltf">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\DamagedHelmet.bin">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_albedo.jpg">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_normal.jpg">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_metalRoughness.jpg">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_AO.jpg">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
+    <CopyFileToFolders Include="assets\models\DamagedHelmet\Default_emissive.jpg">
+      <Filter>Assets</Filter>
+    </CopyFileToFolders>
   </ItemGroup>
   <ItemGroup>
     <FxCompile Include="shaders\MeshVertexShader.hlsl">
