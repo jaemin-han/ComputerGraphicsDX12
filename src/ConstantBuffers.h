@@ -17,7 +17,9 @@ struct Material {
     float roughness;
     float normalScale = 1.0f;
     int hasNormalTexture = 0;
-    float padding;
+    float occlusionStrength = 1.0f;
+    DirectX::XMFLOAT3 emissiveFactor = {};
+    float padding = 0.0f;
 };
 
 // b0(cbuffer MeshConstants)다. 드로우 하나에 속하는 값이다. 같은 메시를 여러
@@ -71,15 +73,17 @@ struct PassConstants {
     float padding[3];
 };
 
-static_assert(sizeof(Material) == 2 * 16, "Must match HLSL Material.");
+static_assert(sizeof(Material) == 3 * 16, "Must match HLSL Material.");
 static_assert(offsetof(Material, metallic) == 12);
 static_assert(offsetof(Material, roughness) == 16);
 static_assert(offsetof(Material, normalScale) == 20);
 static_assert(offsetof(Material, hasNormalTexture) == 24);
-static_assert(sizeof(MeshConstants) == 11 * 16, "Must match HLSL b0.");
+static_assert(offsetof(Material, occlusionStrength) == 28);
+static_assert(offsetof(Material, emissiveFactor) == 32);
+static_assert(sizeof(MeshConstants) == 12 * 16, "Must match HLSL b0.");
 static_assert(offsetof(MeshConstants, invTranspose) == 4 * 16);
 static_assert(offsetof(MeshConstants, material) == 8 * 16);
-static_assert(offsetof(MeshConstants, modelHandedness) == 10 * 16);
+static_assert(offsetof(MeshConstants, modelHandedness) == 11 * 16);
 static_assert(sizeof(SpotLight) == 7 * 16, "Must match HLSL SpotLight.");
 static_assert(offsetof(SpotLight, viewProj) == 3 * 16);
 static_assert(sizeof(PassConstants) == 17 * 16, "Must match HLSL b1.");

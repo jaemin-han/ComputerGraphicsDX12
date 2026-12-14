@@ -19,16 +19,16 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 - **GPU 타임스탬프**는 큐 한 개의 주파수(`ticks/s`)와 공유 쿼리 힙 20칸을 쓴다. 그림자·하늘·메시·톤 매핑·ImGui의 시작과 끝을 프레임 칸마다 10개씩 기록해 해당 `FrameResource` 의 리드백 버퍼로 복사한다. 칸을 다시 쓸 때 이전 제출의 펜스를 기다리고 `hasTimestampSubmission` 을 확인해 읽는다. 사용자가 구현한 변환은 틱 차이를 정수로 먼저 구한 뒤 ms로 바꾼다.
 - **초기화 업로드와 자원 수명**: `LoadResources()` 는 0번 칸 할당자로 하늘·텍스처·장면 업로드를 한 번에 기록한다. 제출 직후의 `Signal()` 값(1)을 그 칸의 `fenceValue` 와 모든 업로드 버퍼에 붙이고 `m_frameIndex` 를 1로 넘긴다(`WaitForGpu()` 없음). 업로드 버퍼는 `Engine` 의 지연 해제 큐(`std::deque<PendingRelease>`, 입구 `DeferRelease()`)에 들어간다. `Render()` 시작의 펜스 대기 직후 `ReleaseCompletedResources()` 가 `GetCompletedValue()` 이하 항목을 앞에서부터 놓는다. ImGui에 `Pending releases` 개수를 표시한다.
 - **메시 버퍼**는 `DEFAULT` 힙이다. `COMMON` 으로 만들고(버퍼는 시작 상태가 무시되고 `COMMON` 으로 생성됨) 스테이징 `UPLOAD` 버퍼에서 `CopyBufferRegion` 으로 복사한다. 이때 `COPY_DEST` 로 암묵 승격되고, 배리어로 `VERTEX_AND_CONSTANT_BUFFER` / `INDEX_BUFFER` 로 바꾼다. 버퍼는 제출이 끝나면 `COMMON` 으로 decay하고 드로우마다 다시 승격된다. 텍스처는 decay하지 않는다.
-- **장면 데이터**는 메시 배열, 텍스처 배열(`Scene::textures`), 평탄한 `SceneItem` 배열이다. 항목은 메시 인덱스, 월드 행렬, 재질, 베이스 컬러·노멀 텍스처 인덱스를 가진다. 구 격자(`CreateDemoScene`)와 `cgltf` 로더(`LoadGltfScene`)가 모두 같은 `Scene` 타입을 반환하고, 앱 시작 인자(`--scene grid|box|mirror|helmet`)로 초기 장면을 선택한다. glTF 로딩 시 정점(탄젠트 포함)·행렬·인덱스를 LH + CW로 정규화한다. 베이스 컬러는 sRGB, 노멀은 선형으로 읽고 이미지와 색 공간이 같으면 밉 체인을 공유한다. 그림자와 메인 패스는 같은 `DrawScene()` 으로 순회하며, 하늘 구(`m_skyMesh`)는 `Engine` 이 따로 갖는다.
-- **루트 시그니처**와 셰이더 가시 SRV 힙은 각각 하나다. 파라미터 0은 드로우별 `b0` 루트 CBV(176B, 정렬 후 256B), 1은 PS의 공유 테이블 `t0~t2`(irradiance, environment, shadowMap), 2는 패스별 `b1` 루트 CBV(`PassConstants` 272B, 정렬 후 512B), 3은 드로우별 재질 테이블 `t3`(baseColorTexture), 4는 톤 매핑 입력 `t4`(HDR 장면), 5는 드로우별 노멀 맵 `t5` 다. SRV 힙은 256칸으로 `0~2` 번은 공유, `3` 번은 ImGui 폰트, `4` 번부터 기본 흰색·장면 재질·HDR 텍스처를 선형 할당한다. 정적 샘플러는 `s0`(선형 반복, 전체 밉)과 `s1`(그림자 비교, 흰색 테두리)이다.
+- **장면 데이터**는 메시 배열, 텍스처 배열(`Scene::textures`), 평탄한 `SceneItem` 배열이다. 항목은 메시 인덱스, 월드 행렬, 재질, 베이스 컬러·MR·발광·AO·노멀 텍스처 인덱스를 가진다. 구 격자(`CreateDemoScene`)와 `cgltf` 로더(`LoadGltfScene`)가 모두 같은 `Scene` 타입을 반환하고, 앱 시작 인자(`--scene grid|box|mirror|helmet`)로 초기 장면을 선택한다. glTF 로딩 시 정점(탄젠트 포함)·행렬·인덱스를 LH + CW로 정규화한다. 베이스 컬러와 발광은 sRGB, MR·AO·노멀은 선형으로 읽고 이미지와 색 공간이 같으면 밉 체인을 공유한다. 그림자와 메인 패스는 같은 `DrawScene()` 으로 순회하며, 하늘 구(`m_skyMesh`)는 `Engine` 이 따로 갖는다.
+- **루트 시그니처**와 셰이더 가시 SRV 힙은 각각 하나다. 파라미터 0은 드로우별 `b0` 루트 CBV(192B, 정렬 후 256B), 1은 PS의 공유 테이블 `t0~t2`(irradiance, environment, shadowMap), 2는 패스별 `b1` 루트 CBV(`PassConstants` 272B, 정렬 후 512B), 3은 드로우별 재질 테이블 `t3~t7`(베이스 컬러·MR·발광·AO·노멀), 4는 톤 매핑 입력 `t8`(HDR 장면)이다. SRV 힙은 256칸으로 `0~2` 번은 공유, `3` 번은 ImGui 폰트, `4` 번부터 텍스처 조합별로 연속 5칸씩 할당하고 마지막에 HDR 1칸을 둔다. 빈 칸의 SRV는 같은 흰색 리소스를 가리킨다. 정적 샘플러는 `s0`(선형 반복, 전체 밉)과 `s1`(그림자 비교, 흰색 테두리)이다.
 - **sRGB 입출력과 밉 체인**에서 베이스 컬러 PNG는 `MakeSRGB` 와 `DirectX::GenerateMipMaps` 를 거쳐 선형 공간에서 필터링한 밉 체인을 갖는다. `FLIP_DISCARD` 스왑체인의 `R8G8B8A8_UNORM` 버퍼 2장에는 톤 매핑용 `_SRGB` RTV(`0~1`)와 ImGui용 `_UNORM` RTV(`2~3`)가 있다. 4번 RTV는 HDR 텍스처에 쓴다.
 - **렌더 패스와 배리어**
   1. 그림자 패스는 `R32_TYPELESS` 2048² 단일 텍스처를 `DEPTH_WRITE` 로 쓰고 `PIXEL_SHADER_RESOURCE` 로 넘긴다. 메인 메시가 읽은 뒤 `Close()` 전에 `DEPTH_WRITE` 로 돌려놓는다.
   2. 스카이 패스는 깊이를 끄고 `CULL_MODE_FRONT` 로 구 안쪽에 환경 큐브맵을 그린다. 하늘 VS는 카메라 뷰의 회전만 적용한다. 출력은 선형 `R16G16B16A16_FLOAT` HDR RTV다.
-  3. 메인 메시 패스는 같은 HDR RTV와 `D32_FLOAT` 깊이 버퍼에 그린다. Cook-Torrance 직접광 PBR과 `3×3` PCF를 적용하고 항별·`Base color` 뷰와 `Force mip 0` 을 지원한다.
+  3. 메인 메시 패스는 같은 HDR RTV와 `D32_FLOAT` 깊이 버퍼에 그린다. Cook-Torrance 직접광 PBR과 `3×3` PCF를 적용하고 `Final` 에만 발광을 더한다. AO는 간접광을 붙일 때까지 디버그 뷰에서 확인한다. 조명 항별·재질 채널별 뷰와 `Force mip 0` 을 지원한다.
   4. 톤 매핑 패스는 HDR 텍스처를 `RENDER_TARGET` 에서 `PIXEL_SHADER_RESOURCE` 로 전환해 풀스크린 삼각형에서 읽는다. `Final` 은 [Khronos PBR Neutral](https://github.com/KhronosGroup/ToneMapping/tree/180b1a7bddec33f73fe41712a2963cc3ad8e5547/PBR_Neutral)로 압축하고, 디버그 뷰는 원래 값을 통과시킨다. `_SRGB` RTV가 선형 출력에 sRGB 인코딩을 적용한다. HDR 텍스처는 한 장을 공유하고 패스가 끝나면 `RENDER_TARGET` 으로 돌려놓는다.
   5. ImGui는 같은 백버퍼의 `_UNORM` RTV로 전환해 렌더링한 뒤, 백버퍼를 `PRESENT` 상태로 돌려놓는다.
-- **현재 비어 있는 지점**은 MR/AO/Emissive, IBL, 알파 마스크, 창 리사이즈다.
+- **현재 비어 있는 지점**은 IBL, 알파 마스크, 창 리사이즈다.
 
 ## 2. 다음 목표와 작업 인수인계
 
@@ -46,7 +46,8 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 | 4 | (완료 12/08) 재질별 디스크립터 테이블(선형 할당) + sRGB 입력·출력 + 베이스 컬러 밉(`DirectXTex`) | 3~4일 | `BoxTextured` 색·UV가 기준 뷰어 Base Color와 일치, LOD 0 강제 토글 | 12/14주 |
 | 5 | (완료 12/09) `DEFAULT` 힙 메시 업로드 + 펜스 기반 지연 해제 큐 | 2~3일 | `WaitForGpu()` 없이 스테이징 회수, 4번 화면 유지, 경고 0건 | 12/21주 |
 | 6 | (완료 12/10) 패스별 GPU 타임스탬프(`ID3D12QueryHeap`, 펜스 확인 후 리드백) + `R16G16B16A16_FLOAT` HDR 오프스크린 + PBR Neutral 톤 매핑 | 3~4일 | ImGui에 패스별 ms 표시, 1을 넘는 값이 롤오프되고 ImGui 색 정상, 톤 매핑 패스 ms 측정 | 12/21주 |
-| 7 | 정점 `tangent` + 탄젠트 노멀 매핑 + MR·AO·Emissive 연결 | 3~4일 | `NormalTangentMirrorTest` 통과 후 `DamagedHelmet` 채널별 확인 | 12/28주 |
+| 7 | (완료 12/14) 정점 `tangent` + 탄젠트 노멀 매핑 + MR·AO·Emissive 연결 | 3~4일 | `NormalTangentMirrorTest` 통과 후 `DamagedHelmet` 채널별 확인 | 12/28주 |
+| 7.5 | (예정) glTF 손전등 모델로 스포트라이트 위치와 방향 시각화 | 미정 | ImGui에서 표시를 전환하고 위치·목표점을 움직여 모델이 광원을 따라가는지 확인한다. 표시 여부가 실제 조명과 그림자에 영향을 주지 않는다. | 작업 8 전 |
 | 8 | 오프라인 specular IBL 프리필터링 + 컴퓨트 셰이더로 BRDF LUT 생성 + `DamagedHelmet` 기준 뷰어 비교 | 3~4일 | 생성한 LUT를 IBL에서 사용해 거칠기별 반사 차이를 확인하고, 같은 환경·톤 매퍼 조건으로 나란히 비교 컷을 남긴다 | 1/10 하드 컷 |
 | 9 | 창 리사이즈(필수) 후 알파 마스크와 `Sponza` (선택) | 3~5일 | 필수 리사이즈 완료 기준은 표 아래에 명시한다. 선택 작업은 그림자 패스를 포함한 알파 마스크의 잎 컷아웃과 `Sponza` 대량 드로우의 패스별 ms를 확인한다 | 1/11주 |
 | 10 | 측정 정리 + `README.md`·`docs/portfolio/materials.md` 마감 + 1차 동결 | 4~5일 | 패스별 GPU 시간표, 재현 절차, 지원하는 glTF 범위·에셋 출처 | 1/18주 |
@@ -67,10 +68,12 @@ DX11 강의(Part 2~4)에서 배운 내용을 DX12로 옮기며 발전시키는 �
 
 ### 최신 인수인계 (항상 최신 1건만 덮어써서 유지)
 
-- 6번을 완료했다. 프레임 칸별 리드백과 제출 표시를 두고, 같은 그래픽스 큐에서 HDR 타깃 한 장을 다시 쓰는 흐름은 사용자가 판단했다. 톤 매핑에는 Khronos 공식 GLSL의 HLSL 포트를 적용했다. 출처·리비전은 `ToneMapPixelShader.hlsl` 에, Apache-2.0 전문은 `docs/licenses/Apache-2.0.txt` 에 있다.
-- Debug x64의 `grid`·`box` 모두 기본 디버그 레이어와 GBV에서 정상 종료하고 경고·오류가 각각 0건이었다. 캡처한 두 프레임의 `Tone map` 항목은 각각 `0.010 ms`였다. 구 격자에서 선형 채널 값 `1` 초과로 확인한 하이라이트 표본은 톤 매핑 뒤 sRGB 8비트 최대 채널 값 `240~252`로 분포했고, ImGui 제목 표시줄과 색상 조작부의 표본 색은 일치했다.
 - 7번의 탄젠트 읽기·LH 변환과 노멀 매핑을 확인했다. `ResolveWorldNormal()` 은 선형 RGB를 디코딩하고 보간된 탄젠트를 직교화한 뒤 월드 법선을 만든다. `--scene mirror` 의 RenderDoc 픽셀 (686, 620)에서 월드 법선 Z는 약 -0.448로 계산값과 일치했다. ImGui `Normal map` 과 `World normal` 에서 샘플과 변환 결과를 볼 수 있다.
-- `--scene helmet` 에서 MikkTSpace 출력을 `ApplyCornerTangents()` 로 정점에 반영한다. 꼭짓점 46,356개를 RH·LH 양쪽에서 비교했고, Helmet에서 정점 14,556개를 유지했다. RenderDoc의 (960, 540)에서 탄젠트 부호는 0에서 -1로 바뀌었고 월드 법선은 TBN 계산값과 일치했다. Debug x64의 기본 디버그 레이어와 별도 GBV 빌드에서 `helmet`·`mirror`·`box`·`grid` 가 정상 종료했고 D3D12 경고·오류는 0건이었다. 다음은 MR·AO·Emissive 연결이다.
+- `--scene helmet` 에서 MikkTSpace 출력을 `ApplyCornerTangents()` 로 정점에 반영한다. 꼭짓점 46,356개를 RH·LH 양쪽에서 비교했고, Helmet에서 정점 14,556개를 유지했다. RenderDoc의 (960, 540)에서 탄젠트 부호는 0에서 -1로 바뀌었고 월드 법선은 TBN 계산값과 일치했다. Debug x64의 기본 디버그 레이어와 별도 GBV 빌드에서 `helmet`·`mirror`·`box`·`grid` 가 정상 종료했고 D3D12 경고·오류는 0건이었다.
+- 12/14 작업 7을 마쳤다. 사용자가 재질 테이블 공유와 흰색 SRV 재사용, MR 채널과 계수, AO 강도 보간, Final 전용 발광 합성을 결정했다. 기본 Debug와 별도 GBV 검증 빌드에서 네 장면이 정상 종료했고 D3D12 경고·오류는 0건이었다. 광원 세기 0에서 헬멧의 발광을 끄면 HDR Final의 49,294픽셀이 바뀌고 BRDF·Fresnel은 동일했다.
+- `DirectLighting()` 은 항상 직접광을 반환하고 중간값을 `out LightingDebugData` 에 기록한다. `main()` 은 디버그 뷰를 먼저 반환하고 마지막에 직접광과 발광을 합친다. 별도 Debug GBV 빌드에서 네 장면의 17개 뷰 모두 리팩터링 전후 HDR 출력이 바이트 단위로 일치했다.
+- 다음은 작업 7.5다. 기존 장면에 glTF 손전등 한 개를 추가한다. 모델의 렌즈 위치와 전방 축을 확인하고, 매 프레임 `Light position` 과 `Light target` 으로 월드 행렬을 구성한다. 렌즈가 광원 위치에 놓이고 목표점을 향하는지 확인한다. 모델은 깊이 테스트를 유지하되 그림자 패스에서 제외한다. ImGui로 표시만 전환하고 원뿔과 조작 기즈모는 보류한다.
+- 작업 8은 헬멧 한 픽셀에서 `albedo`, `irradiance`, `n·l` 과 출사 radiance의 관계를 복습하고 환경광으로 확장한다. IBL 간접광에 AO를 적용하고 직접광과 발광은 그대로 둔다. IBL 디버그 뷰를 추가할 때는 직접광 뷰의 조기 반환 범위를 좁힌다.
 
 ## 3. 다시 공부할 것 (면접 구술 체크리스트)
 

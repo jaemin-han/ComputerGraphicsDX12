@@ -3,15 +3,15 @@
 // 구 격자 장면의 직접광 PBR이다. 스포트라이트에서 오는 빛을 Lambert diffuse와
 // Cook-Torrance specular로 셰이딩한다. BRDF는 노트(PBR 4절) 그대로 diffuse에
 // 1/π를 남기고 specular에는 π를 곱하지 않는다. 그래서 광원 값은 빛을 수직으로
-// 받는 면에 들어오는 irradiance다. 하늘빛(IBL)은 마감 뒤에 다루므로, 빛이 닿지
-// 않는 곳(그림자 포함)은 검정이다.
+// 받는 면에 들어오는 irradiance다. AO는 IBL을 추가할 때 간접광에 적용한다.
 
-// 루트 파라미터 1의 공유 테이블(t0~t2)에서 그림자 맵(t2)을, 루트 파라미터
-// 3의 재질별 테이블에서 베이스 컬러 텍스처(t3)를 읽는다. 그림자 맵은 메시
-// 패스 전에 배리어로 PS가 읽는 상태가 돼 있어야 한다.
 Texture2D shadowMap : register(t2);
+// 재질 테이블의 순서대로 t3~t7을 읽는다.
 Texture2D baseColorTexture : register(t3);
-Texture2D normalTexture : register(t5);
+Texture2D metallicRoughnessTexture : register(t4);
+Texture2D emissiveTexture : register(t5);
+Texture2D occlusionTexture : register(t6);
+Texture2D normalTexture : register(t7);
 SamplerState linearWrapSampler : register(s0);
 // 루트 시그니처의 그림자 맵용 정적 비교 샘플러다.
 SamplerComparisonState shadowCompareSampler : register(s1);
@@ -34,6 +34,10 @@ static const int DebugViewShadowFactor = 9;   // ShadowFactor() 결과
 static const int DebugViewBaseColor = 10;     // sRGB 디코딩된 선형 base color
 static const int DebugViewNormalMap = 11;
 static const int DebugViewWorldNormal = 12;
+static const int DebugViewMetallic = 13;
+static const int DebugViewRoughness = 14;
+static const int DebugViewAO = 15;
+static const int DebugViewEmissive = 16;
 
 // 미세면 하나가 빛을 반사하는 비율 F다(Schlick 근사, 채널별 0~1). 정면 반사율
 // F0은 metallic 워크플로로 정한다. 비금속은 0.04, 금속은 albedo다. vDotH가 1이면
@@ -70,14 +74,27 @@ float GeometrySmith(float nDotL, float nDotV, float roughness)
     return SchlickG1(nDotL, k) * SchlickG1(nDotV, k);
 }
 
-// 광원 하나에서 와서 눈으로 나가는 radiance다. l은 표면에서 광원으로 가는 단위
-// 벡터, irradiance는 감쇠까지 곱한 광원 값이다. 광원이 여럿이면 main이 더한다.
+struct LightingDebugData
+{
+    float3 fresnel;
+    float distribution;
+    float geometry;
+    float3 diffuseWeight;
+    float3 diffuseBrdf;
+    float3 specularBrdf;
+    float3 brdf;
+};
+
+// 광원 하나의 빛이 표면에서 눈 쪽으로 반사된 radiance를 반환한다.
+// albedo는 선형 베이스 컬러다. 비금속의 확산색과 금속의 F0에 쓰인다.
+// irradiance는 빛에 수직인 면 기준이다. 실제 면의 기울기는 n·l로 반영한다.
 // 반사율 방정식에서 점광원 하나만 남기면 BRDF × irradiance × n·l이다. BRDF는
 // 확산(kDiffuse · albedo / π)과 정반사(DFG / (4 n·l n·v))의 합이고, kDiffuse는
 // 정반사하고 남은 빛 중 금속이 흡수하지 않은 몫이다. n·l을 saturate하므로 표면
 // 뒤에서 오는 빛은 0이다.
 float3 DirectLighting(float3 albedo, float metallic, float roughness,
-                      float3 n, float3 v, float3 l, float3 irradiance)
+                      float3 n, float3 v, float3 l, float3 irradiance,
+                      out LightingDebugData debug)
 {
     float3 halfway = normalize(l + v);
     float nDotL = saturate(dot(n, l));
@@ -93,28 +110,33 @@ float3 DirectLighting(float3 albedo, float metallic, float roughness,
     float G = GeometrySmith(nDotL, nDotV, roughness);
     float3 fSpec = D * F * G / max(4 * nDotL * nDotV, 1e-7);
 
-    float3 BRDF = kDiffuse * fDiff + fSpec;
+    float3 diffuseBrdf = kDiffuse * fDiff;
+    float3 BRDF = diffuseBrdf + fSpec;
 
-    float3 radiance = irradiance * BRDF * nDotL;
+    debug.fresnel = F;
+    debug.distribution = D;
+    debug.geometry = G;
+    debug.diffuseWeight = kDiffuse;
+    debug.diffuseBrdf = diffuseBrdf;
+    debug.specularBrdf = fSpec;
+    debug.brdf = BRDF;
 
-    // 디버그 뷰는 위에서 구한 중간값 하나로 바꿔 돌려준다. 같은 값을 따로
-    // 다시 계산하지 않으므로 화면이 곧 이 함수의 중간 결과다. 중간에 return을
-    // 여러 번 두면 FXC가 초기화되지 않은 변수 경고(X4000)를 내서 값만 바꾼다.
-    if (debugView == DebugViewFresnel)
-        radiance = F;
-    else if (debugView == DebugViewDistribution)
-        radiance = D;
-    else if (debugView == DebugViewGeometry)
-        radiance = G;
-    else if (debugView == DebugViewDiffuseWeight)
-        radiance = kDiffuse;
-    else if (debugView == DebugViewDiffuseBrdf)
-        radiance = kDiffuse * fDiff;
-    else if (debugView == DebugViewSpecularBrdf)
-        radiance = fSpec;
-    else if (debugView == DebugViewBrdf)
-        radiance = BRDF;
-    return radiance;
+    return irradiance * BRDF * nDotL;
+}
+
+float3 ResolveLightingDebugView(LightingDebugData debug)
+{
+    switch (debugView)
+    {
+    case DebugViewFresnel:       return debug.fresnel;
+    case DebugViewDistribution:  return debug.distribution.xxx;
+    case DebugViewGeometry:      return debug.geometry.xxx;
+    case DebugViewDiffuseWeight: return debug.diffuseWeight;
+    case DebugViewDiffuseBrdf:   return debug.diffuseBrdf;
+    case DebugViewSpecularBrdf:  return debug.specularBrdf;
+    case DebugViewBrdf:          return debug.brdf;
+    default:                     return 0.0f;
+    }
 }
 
 // 스포트라이트의 원뿔 감쇠다(0~1). 점광원과 스포트라이트의 차이는 이 계수
@@ -193,17 +215,19 @@ float3 ResolveWorldNormal(float3 normalSample, float3 geometricNormal,
                      normalTangent.z * geometricNormal);
 }
 
+float3 SampleMaterial(Texture2D tex, float2 uv)
+{
+    return forceMipZero == 0 ? tex.Sample(linearWrapSampler, uv).rgb
+                             : tex.SampleLevel(linearWrapSampler, uv, 0).rgb;
+}
+
 float4 main(PixelShaderInput input) : SV_TARGET
 {
     float3 n = normalize(input.normalWorld);
     float3 normalSample = 0.0f;
     if (material.hasNormalTexture != 0)
     {
-        normalSample =
-            forceMipZero == 0
-                ? normalTexture.Sample(linearWrapSampler, input.texcoord).rgb
-                : normalTexture
-                      .SampleLevel(linearWrapSampler, input.texcoord, 0).rgb;
+        normalSample = SampleMaterial(normalTexture, input.texcoord);
         // 탄젠트 부호가 0이면 기하 법선을 쓴다.
         if (input.tangentHandedness != 0.0f)
             n = ResolveWorldNormal(normalSample, n, input.tangentWorld,
@@ -219,14 +243,30 @@ float4 main(PixelShaderInput input) : SV_TARGET
     float3 v = normalize(eyeWorld - input.posWorld);
 
     // forceMipZero가 0이면 픽셀 미분 기반 자동 밉맵을, 0이 아니면 LOD 0을 쓴다.
-    float3 baseColorSample =
-        forceMipZero == 0
-            ? baseColorTexture.Sample(linearWrapSampler, input.texcoord).rgb
-            : baseColorTexture.SampleLevel(linearWrapSampler, input.texcoord, 0)
-                  .rgb;
+    float3 baseColorSample = SampleMaterial(baseColorTexture, input.texcoord);
     float3 albedo = material.albedo * baseColorSample;
     if (debugView == DebugViewBaseColor)
         return float4(albedo, 1.0f);
+
+    float3 mrSample = SampleMaterial(metallicRoughnessTexture, input.texcoord);
+    float3 aoSample = SampleMaterial(occlusionTexture, input.texcoord);
+    float3 emissiveSample = SampleMaterial(emissiveTexture, input.texcoord);
+
+    // glTF는 B에 금속도, G에 거칠기를 저장한다.
+    float metallic = mrSample.z * material.metallic;
+    float roughness = mrSample.y * material.roughness;
+
+    float ao = lerp(1.0f, aoSample.r, material.occlusionStrength);
+    float3 emission = emissiveSample * material.emissiveFactor;
+
+    if (debugView == DebugViewMetallic)
+        return float4(metallic.xxx, 1);
+    if (debugView == DebugViewRoughness)
+        return float4(roughness.xxx, 1);
+    if (debugView == DebugViewAO)
+        return float4(ao.xxx, 1);
+    if (debugView == DebugViewEmissive)
+        return float4(emission, 1);
 
     // 광원까지의 거리는 감쇠에 쓰고, 방향은 정규화해서 BRDF에 쓴다.
     float3 toLight = spotLight.position - input.posWorld;
@@ -247,10 +287,13 @@ float4 main(PixelShaderInput input) : SV_TARGET
     if (debugView == DebugViewShadowFactor)
         return float4(shadow.xxx, 1.0f);
 
-    // 원뿔 밖이나 그림자 속이면 이 광원의 직접광이 통째로 꺼진다. 다른 빛(IBL)이
-    // 없으므로 그곳은 검정이다.
+    // 원뿔 밖이나 그림자 속에서는 직접광이 꺼져도 자체 발광은 남는다.
     float3 irradiance = spotLight.radiance * attenuation * spot * shadow;
-    float3 color = DirectLighting(albedo, material.metallic, material.roughness,
-                                  n, v, l, irradiance);
-    return float4(color, 1.0f);
+    LightingDebugData debug;
+    float3 direct = DirectLighting(albedo, metallic, roughness, n, v, l,
+                                   irradiance, debug);
+    if (debugView != DebugViewFinal)
+        return float4(ResolveLightingDebugView(debug), 1.0f);
+
+    return float4(direct + emission, 1.0f);
 }

@@ -1,6 +1,6 @@
 #include "Common.hlsli"
 
-Texture2D<float4> hdrScene : register(t4);
+Texture2D<float4> hdrScene : register(t8);
 
 // Copyright 2024 The Khronos Group, Inc. (Apache-2.0)
 // PBR_Neutral/pbrNeutral.glsl을 HLSL로 옮겼다.

@@ -7,7 +7,9 @@
 #include <d3d12sdklayers.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
+#include <map>
 #include <climits>
 #include <cmath>
 #include <cstddef>
@@ -152,9 +154,7 @@ void Engine::LoadResources(SceneKind sceneKind) {
     m_irradianceMap = Texture::Load(
         m_device.Get(), m_commandList.Get(), folder / "kloofendal_diffuse.dds",
         uploadBuffers, {/*srgb=*/false, /*generateMips=*/false});
-    // 기본 흰색은 baseColorTexture가 없는 재질의 t3 칸을 대신 채우므로 실제
-    // 베이스 컬러 텍스처와 같은 _SRGB로 만든다. 255는 어느 쪽으로 읽어도
-    // 1.0이라 화면은 그대로이고 뜻만 맞춘다.
+    // 흰색 255는 sRGB 디코딩 후에도 1이므로 모든 빈 칸에서 공유한다.
     m_defaultWhiteTexture = Texture::CreateSolidColor(
         m_device.Get(), m_commandList.Get(), 255, 255, 255, 255, uploadBuffers,
         /*srgb=*/true);
@@ -510,7 +510,7 @@ void Engine::CreateShadowMap() {
 
 void Engine::CreatePipeline() {
     // 루트 시그니처는 셰이더가 받는 인자 목록이다.
-    D3D12_ROOT_PARAMETER rootParameters[kRootNormalTexture + 1] = {};
+    D3D12_ROOT_PARAMETER rootParameters[kRootHdrTexture + 1] = {};
 
     // 0: 드로우별 b0. 드로우마다 바뀌므로, 디스크립터를 거치지 않고 GPU
     // 주소를 바로 넘기는 루트 CBV로 둔다. VS가 행렬을, PS가 재질을 읽으므로
@@ -543,11 +543,10 @@ void Engine::CreatePipeline() {
     passConstants.Descriptor.RegisterSpace = 0;
     passConstants.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    // 3: 드로우별 재질 테이블 t3(baseColorTexture). 선형 할당된 SRV 칸 하나를
-    // 가리킨다.
+    // 루트 3은 재질 t3~t7을 가리킨다.
     D3D12_DESCRIPTOR_RANGE materialRange = {};
     materialRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    materialRange.NumDescriptors = 1;
+    materialRange.NumDescriptors = kMaterialTableSize;
     materialRange.BaseShaderRegister = 3; // t3
     materialRange.RegisterSpace = 0;
     materialRange.OffsetInDescriptorsFromTableStart = 0;
@@ -559,19 +558,13 @@ void Engine::CreatePipeline() {
     materialTextures.DescriptorTable.pDescriptorRanges = &materialRange;
     materialTextures.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-    // 4: 톤 매핑의 HDR 입력(t4). 톤 매핑 패스에서만 묶는다.
+    // 4: 톤 매핑의 HDR 입력(t8). 톤 매핑 패스에서만 묶는다.
     D3D12_DESCRIPTOR_RANGE hdrRange = materialRange;
-    hdrRange.BaseShaderRegister = 4; // t4
+    hdrRange.NumDescriptors = 1;
+    hdrRange.BaseShaderRegister = 8; // t8
     D3D12_ROOT_PARAMETER &hdrTexture = rootParameters[kRootHdrTexture];
     hdrTexture = materialTextures;
     hdrTexture.DescriptorTable.pDescriptorRanges = &hdrRange;
-
-    // 5: 드로우별 선형 노멀 맵(t5).
-    D3D12_DESCRIPTOR_RANGE normalRange = materialRange;
-    normalRange.BaseShaderRegister = 5; // t5
-    D3D12_ROOT_PARAMETER &normalTexture = rootParameters[kRootNormalTexture];
-    normalTexture = materialTextures;
-    normalTexture.DescriptorTable.pDescriptorRanges = &normalRange;
 
     // 바꿀 일이 없는 샘플러라 루트 시그니처에 정적 샘플러로 넣는다. 샘플러
     // 힙과 바인딩 호출이 필요 없다.
@@ -711,19 +704,29 @@ void Engine::CreateTextureViews() {
         m_device.Get(), SrvCpuHandle(kEnvironmentMapSlot));
     CreateShadowMapViews();
 
-    // 3번(kGuiFontSlot)은 ImGui가 사용하고, 4번(kLinearSrvStart)부터 기본 흰색
-    // 텍스처와 장면 재질 텍스처를 선형 할당한다.
+    // 재질마다 연속 5칸을 채운다. 빈 칸은 같은 흰색 리소스를 가리킨다.
     m_nextSrvSlot = kLinearSrvStart;
-    m_defaultWhiteSrvSlot = AllocateSrvSlot();
-    m_defaultWhiteTexture.CreateShaderResourceView(
-        m_device.Get(), SrvCpuHandle(m_defaultWhiteSrvSlot));
-
-    m_sceneTextureSrvSlots.clear();
-    m_sceneTextureSrvSlots.reserve(m_scene.textures.size());
-    for (const Texture &texture : m_scene.textures) {
-        const UINT slot = AllocateSrvSlot();
-        texture.CreateShaderResourceView(m_device.Get(), SrvCpuHandle(slot));
-        m_sceneTextureSrvSlots.push_back(slot);
+    m_itemTableStarts.clear();
+    m_itemTableStarts.reserve(m_scene.items.size());
+    // 구 격자처럼 상수만 다른 항목은 테이블 하나를 공유한다.
+    using TableKey = std::array<std::size_t, kMaterialTableSize>;
+    std::map<TableKey, UINT> tables;
+    for (const SceneItem &item : m_scene.items) {
+        const MaterialTextures &maps = item.textures;
+        const TableKey key = {maps.baseColor, maps.metallicRoughness,
+                              maps.emissive, maps.occlusion, maps.normal};
+        const auto [table, inserted] = tables.emplace(key, m_nextSrvSlot);
+        if (inserted) {
+            for (std::size_t index : key) {
+                const Texture &texture = index == kNoTexture
+                                             ? m_defaultWhiteTexture
+                                             : m_scene.textures[index];
+                const UINT slot = AllocateSrvSlot();
+                texture.CreateShaderResourceView(m_device.Get(),
+                                                 SrvCpuHandle(slot));
+            }
+        }
+        m_itemTableStarts.push_back(table->second);
     }
 }
 
@@ -885,7 +888,8 @@ void Engine::BuildGui() {
     ImGui::Combo("View", &lighting.debugView,
                  "Final\0F (Fresnel)\0D (GGX)\0G (Smith)\0kDiffuse\0"
                  "Diffuse BRDF\0Specular BRDF\0BRDF\0Spot factor\0"
-                 "Shadow factor\0Base color\0Normal map\0World normal\0");
+                 "Shadow factor\0Base color\0Normal map\0World normal\0"
+                 "Metallic\0Roughness\0AO\0Emissive\0");
     ImGui::Checkbox("Force mip 0", &lighting.forceMipZero);
     ImGui::DragFloat3("Light position", &lighting.position.x, 0.02f);
     ImGui::DragFloat3("Light target", &lighting.target.x, 0.02f);
@@ -1129,7 +1133,7 @@ void Engine::Render() {
     // 구 격자와 바닥(또는 glTF 장면). 깊이 테스트가 있어서 그리는 순서와
     // 상관없이 카메라에 가까운 것이 남는다. 하늘은 깊이를 쓰지 않았으므로 깊이
     // 버퍼는 클리어 값 그대로이고, 이 메시들은 하늘 위에 덮인다. 메시 PS가
-    // 그림자 맵(t2)과 재질 텍스처(t3)를 읽는 것은 여기서부터다.
+    // 그림자 맵(t2)과 재질 텍스처(t3~t7)를 읽는 것은 여기서부터다.
     RecordTimestamp(TimedPass::Mesh, Timestamp::Begin);
     m_commandList->SetPipelineState(m_meshPipeline.Get());
     DrawScene(frame, /*bindMaterials=*/true);
@@ -1202,21 +1206,11 @@ void Engine::Render() {
 }
 
 void Engine::DrawScene(FrameResource &frame, bool bindMaterials) {
-    for (const SceneItem &item : m_scene.items) {
+    for (std::size_t i = 0; i < m_scene.items.size(); ++i) {
+        const SceneItem &item = m_scene.items[i];
         if (bindMaterials) {
-            const UINT baseColorSlot =
-                item.baseColorTextureIndex == kNoTexture
-                    ? m_defaultWhiteSrvSlot
-                    : m_sceneTextureSrvSlots[item.baseColorTextureIndex];
             m_commandList->SetGraphicsRootDescriptorTable(
-                kRootMaterialTextures, SrvGpuHandle(baseColorSlot));
-
-            const UINT normalSlot =
-                item.normalTextureIndex == kNoTexture
-                    ? m_defaultWhiteSrvSlot
-                    : m_sceneTextureSrvSlots[item.normalTextureIndex];
-            m_commandList->SetGraphicsRootDescriptorTable(
-                kRootNormalTexture, SrvGpuHandle(normalSlot));
+                kRootMaterialTextures, SrvGpuHandle(m_itemTableStarts[i]));
         }
         const Mesh &mesh = m_scene.meshes[item.meshIndex];
         const XMMATRIX world = XMLoadFloat4x4(&item.world);

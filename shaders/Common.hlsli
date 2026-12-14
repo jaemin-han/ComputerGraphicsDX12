@@ -15,7 +15,9 @@ struct Material
     float roughness;
     float normalScale;
     int hasNormalTexture;
-    float padding; // C++과 맞춰 다음 b0 멤버는 160바이트 위치에 둔다.
+    float occlusionStrength;
+    float3 emissiveFactor;
+    float padding; // C++과 맞춰 다음 b0 멤버는 176바이트 위치에 둔다.
 };
 
 // C++의 MeshConstants와 같은 배치다. 드로우마다 루트 파라미터 0이 이 버퍼의

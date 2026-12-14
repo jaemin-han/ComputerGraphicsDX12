@@ -35,8 +35,7 @@ struct GltfDocument {
 struct PrimitiveEntry {
     std::size_t meshIndex = 0;
     Material material = {};
-    std::size_t baseColorTextureIndex = kNoTexture;
-    std::size_t normalTextureIndex = kNoTexture;
+    MaterialTextures textures;
 };
 
 // 같은 이미지를 색 텍스처와 선형 텍스처(노멀·MR·AO)에서 다르게
@@ -324,6 +323,12 @@ Material ReadPrimitiveMaterial(const cgltf_material *gltfMaterial) {
         material.metallic = pbr.metallic_factor;
         material.roughness = pbr.roughness_factor;
     }
+    if (gltfMaterial) {
+        const auto &factor = gltfMaterial->emissive_factor;
+        material.emissiveFactor = {factor[0], factor[1], factor[2]};
+        if (gltfMaterial->occlusion_texture.texture)
+            material.occlusionStrength = gltfMaterial->occlusion_texture.scale;
+    }
     return material;
 }
 
@@ -388,25 +393,6 @@ std::size_t LoadTextureView(
                                            {srgb, /*generateMips=*/true}));
     cache.emplace(key, textureIndex);
     return textureIndex;
-}
-
-// 색 공간은 이미지 파일이 아니라 재질 슬롯이 정한다.
-// glTF 규격상 baseColor·emissive 텍스처는 sRGB 색이고 normal·
-// metallicRoughness·occlusion은 선형 데이터다. 그래서 슬롯별 함수가 srgb
-// 값만 정하고 실제 로딩은 공통 LoadTextureView에 맡긴다.
-std::size_t LoadBaseColorTexture(
-    ID3D12Device *device, ID3D12GraphicsCommandList *commandList,
-    const std::filesystem::path &gltfDirectory,
-    const cgltf_material *gltfMaterial,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> &uploadBuffers,
-    TextureCache &cache, Scene &scene) {
-    if (!gltfMaterial || !gltfMaterial->has_pbr_metallic_roughness)
-        return kNoTexture;
-
-    return LoadTextureView(
-        device, commandList, gltfDirectory,
-        gltfMaterial->pbr_metallic_roughness.base_color_texture,
-        /*srgb=*/true, uploadBuffers, cache, scene);
 }
 
 // glTF 정점과 삼각형 인덱스를 LH + CW 규약으로 정규화한다.
@@ -486,8 +472,7 @@ void AppendNodeItems(
             item.meshIndex = entry.meshIndex;
             XMStoreFloat4x4(&item.world, worldLh);
             item.material = entry.material;
-            item.baseColorTextureIndex = entry.baseColorTextureIndex;
-            item.normalTextureIndex = entry.normalTextureIndex;
+            item.textures = entry.textures;
             items.push_back(item);
         }
     }
@@ -557,19 +542,27 @@ Scene LoadGltfScene(
             PrimitiveEntry entry;
             entry.meshIndex = scene.meshes.size();
             entry.material = ReadPrimitiveMaterial(primitive.material);
-            entry.baseColorTextureIndex = LoadBaseColorTexture(
-                device, commandList, gltfDirectory, primitive.material,
-                uploadBuffers, textureCache, scene);
-            if (primitive.material &&
-                primitive.material->normal_texture.texture) {
-                const cgltf_texture_view &normalTexture =
-                    primitive.material->normal_texture;
-                entry.normalTextureIndex = LoadTextureView(
-                    device, commandList, gltfDirectory, normalTexture,
-                    /*srgb=*/false, uploadBuffers, textureCache, scene);
-                entry.material.normalScale = normalTexture.scale;
-                entry.material.hasNormalTexture =
-                    entry.normalTextureIndex != kNoTexture;
+            // 베이스 컬러와 발광은 sRGB, 나머지 맵은 선형으로 읽는다.
+            if (const cgltf_material *mat = primitive.material) {
+                auto load = [&](const cgltf_texture_view &view, bool srgb) {
+                    return LoadTextureView(device, commandList, gltfDirectory,
+                                           view, srgb, uploadBuffers,
+                                           textureCache, scene);
+                };
+                MaterialTextures &maps = entry.textures;
+                if (mat->has_pbr_metallic_roughness) {
+                    const auto &pbr = mat->pbr_metallic_roughness;
+                    maps.baseColor = load(pbr.base_color_texture, true);
+                    maps.metallicRoughness =
+                        load(pbr.metallic_roughness_texture, false);
+                }
+                maps.emissive = load(mat->emissive_texture, true);
+                maps.occlusion = load(mat->occlusion_texture, false);
+                maps.normal = load(mat->normal_texture, false);
+                if (maps.normal != kNoTexture) {
+                    entry.material.normalScale = mat->normal_texture.scale;
+                    entry.material.hasNormalTexture = 1;
+                }
             }
             scene.meshes.push_back(
                 Mesh::Create(device, commandList, meshData, uploadBuffers));

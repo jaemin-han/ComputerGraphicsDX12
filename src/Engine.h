@@ -56,22 +56,21 @@ class Engine {
     static constexpr UINT64 kConstantBufferSize = 256 * 1024;
     // 루트 시그니처의 파라미터 번호다. 0은 드로우별 b0(루트 CBV, VS와 PS),
     // 1은 PS의 공유 테이블 t0~t2, 2는 패스별 b1(루트 CBV, VS와 PS), 3은
-    // 드로우별 재질 테이블 t3(베이스 컬러), 4는 톤 매핑 입력 t4(HDR 장면)다.
+    // 드로우별 재질 테이블 t3~t7, 4는 톤 매핑 입력 t8(HDR 장면)다.
     static constexpr UINT kRootMeshConstants = 0;
     static constexpr UINT kRootSharedTextures = 1;
     static constexpr UINT kRootPassConstants = 2;
     static constexpr UINT kRootMaterialTextures = 3;
     static constexpr UINT kRootHdrTexture = 4;
-    static constexpr UINT kRootNormalTexture = 5;
+    static constexpr UINT kMaterialTableSize = 5;
 
     // 셰이더 가시 힙의 칸 배치다. 고정 공유 칸과 ImGui 폰트 칸을 앞에 두고,
-    // 그 뒤부터 기본 흰색, 장면 재질, HDR 텍스처를 선형 할당한다.
+    // 그 뒤부터 장면 재질, HDR 텍스처를 선형 할당한다.
     //   0: t0 irradiance   ┐
     //   1: t1 environment  │ 공유 테이블(루트 파라미터 1) = 0번부터 3칸
     //   2: t2 그림자 맵     ┘
     //   3: ImGui 폰트(엔진 테이블 밖, 백엔드가 직접 가리킴)
-    //   4: 1×1 흰색 기본 텍스처(재질에 텍스처가 없을 때 t3에 묶음)
-    //   5~: 장면 재질 텍스처(루트 파라미터 3), HDR 장면(루트 파라미터 4)
+    //   4~: 재질 테이블마다 5칸씩 할당한 뒤 HDR 장면에 1칸을 쓴다.
     static constexpr UINT kIrradianceMapSlot = 0;
     static constexpr UINT kEnvironmentMapSlot = 1;
     static constexpr UINT kShadowMapSlot = 2;
@@ -196,8 +195,7 @@ class Engine {
     ComPtr<ID3D12DescriptorHeap> m_srvHeap;
     UINT m_srvDescriptorSize = 0;
     UINT m_nextSrvSlot = kLinearSrvStart;
-    UINT m_defaultWhiteSrvSlot = 0;
-    std::vector<UINT> m_sceneTextureSrvSlots;
+    std::vector<UINT> m_itemTableStarts;
     // ImGui 백엔드를 초기화했으면 소멸자에서 정리한다.
     bool m_guiInitialized = false;
     // ImGui가 kGuiFontSlot 칸에 SRV를 쓰고 아직 돌려주지 않았는지다.

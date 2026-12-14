@@ -12,13 +12,20 @@
 
 inline constexpr std::size_t kNoTexture = ~std::size_t(0);
 
+struct MaterialTextures {
+    // Scene::textures의 인덱스다. kNoTexture면 흰색 SRV를 쓴다.
+    std::size_t baseColor = kNoTexture;
+    std::size_t metallicRoughness = kNoTexture;
+    std::size_t emissive = kNoTexture;
+    std::size_t occlusion = kNoTexture;
+    std::size_t normal = kNoTexture;
+};
+
 struct SceneItem {
     std::size_t meshIndex = 0;
     DirectX::XMFLOAT4X4 world = {};
     Material material = {};
-    // Scene::textures의 인덱스다. kNoTexture는 해당 텍스처가 없다는 뜻이다.
-    std::size_t baseColorTextureIndex = kNoTexture;
-    std::size_t normalTextureIndex = kNoTexture;
+    MaterialTextures textures;
 };
 
 // 같은 메시와 텍스처를 여러 장면 항목이 공유한다.

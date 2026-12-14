@@ -72,7 +72,6 @@ Scene CreateDemoScene(
             item.material.albedo = row.albedo;
             item.material.metallic = row.metallic;
             item.material.roughness = float(column) / (kGridColumns - 1);
-            item.baseColorTextureIndex = kNoTexture;
             scene.items.push_back(item);
         }
     }
@@ -88,7 +87,7 @@ Scene CreateDemoScene(
     XMStoreFloat4x4(&ground.world, groundWorld);
     ground.material.albedo = {1.0f, 1.0f, 1.0f};
     ground.material.roughness = 1.0f;
-    ground.baseColorTextureIndex = groundTextureIndex;
+    ground.textures.baseColor = groundTextureIndex;
     scene.items.push_back(ground);
 
     return scene;
